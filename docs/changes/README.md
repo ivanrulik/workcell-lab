@@ -1,0 +1,38 @@
+# Change records
+
+Create one record for **each commit**, or one for a PR that will be squash-merged into one commit. This gives the repo an auditable path from a change to the decision behind it and the evidence that it worked. Use a numbered, descriptive filename. The Git commit or PR links to the record through its title/body; the record can link back to a PR when one exists.
+
+Include:
+
+- **Change unit:** commit subject or PR number/title.
+- **Intent and result:** what the change was meant to accomplish and what it actually adds.
+- **Decisions:** links to new or updated decision records, or `none`.
+- **Verification:** exact checks run and outcomes; say `not run` when applicable.
+- **Limits and next step:** important remaining uncertainty and the next useful action.
+
+Keep these records short. They are navigation and evidence, not a copy of the diff. Update the [index](#index) when adding one.
+
+## Index
+
+| Record | Change unit | Decisions |
+| --- | --- | --- |
+| [0001](0001-foundation.md) | Initial foundation commit | [0001](../decisions/0001-project-scope.md), [0002](../decisions/0002-robot-and-tool.md), [0003](../decisions/0003-simulation-fidelity.md) |
+
+## Template
+
+```markdown
+# NNNN — Short change title
+
+Change unit: commit subject or PR number/title
+Date: YYYY-MM-DD
+Decisions: links or none
+
+## Intent and result
+What was needed, and what now exists?
+
+## Verification
+Which commands or reviews ran, and what were the outcomes?
+
+## Limits and next step
+What remains unverified, and what comes next?
+```

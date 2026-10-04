@@ -1,0 +1,17 @@
+# Local build and editor state
+bazel-*
+.cache/
+.venv/
+__pycache__/
+*.pyc
+.idea/
+.vscode/
+
+# Local configuration, credentials, and logs
+.env
+.env.*
+!.env.example
+*.log
+
+# Vendor CAD and converted assets require a provenance and redistribution review.
+vendor-assets/
