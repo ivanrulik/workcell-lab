@@ -145,7 +145,81 @@ The first M1 attempt failed during Bazel package loading because the pinned rele
 
 The deployed default ObjectWorld (`world`) reported `kuka_rsi_hal_module`, `vgc10`, `flange` and `tool_frame`. `GetTransform` returned flange-to-proxy Z of 0.0005 m and flange-to-tool Z of 0.1005 m with identity rotation. Gazebo's managed scene showed seven arm mesh visuals and the proxy envelope nested under the KUKA model. Live `tool0` and proxy poses shared the same orientation and were 0.000500 m apart. The managed simulator advanced from 1,268 to 23,126 iterations with a 2 ms step. The guest and managed solution were left running.
 
-To recheck the managed Gazebo server from the guest:
+### Recheck the deployed frames
+
+Run this in the guest after the M1 build and deployment. Install the Linux x86-64 binary from the [grpcurl v1.9.4 release](https://github.com/fullstorydev/grpcurl/releases/tag/v1.9.4) as `~/bin/grpcurl`. The commands use the edition-aware `protoc` built by the pinned Core build and its fetched schema dependencies.
+
+```bash
+(
+set -eu
+cd ~/intrinsic-core
+descriptor=$(mktemp)
+trap 'rm -- "$descriptor"' EXIT
+bazel-out/linux_x86_64-opt-exec/bin/external/protobuf+/protoc \
+  -I intrinsic_sdk -I intrinsic_apis -I intrinsic_control -I . \
+  -I bazel-intrinsic-core/external/googleapis+ \
+  -I bazel-intrinsic-core/external/protobuf+/src \
+  --include_imports --descriptor_set_out="$descriptor" \
+  intrinsic_sdk/intrinsic/world/proto/object_world_service.proto
+
+python3 - "$descriptor" <<'PY'
+import json
+import math
+from pathlib import Path
+import subprocess
+import sys
+
+flange = {"byName": {"frame": {"objectName": "kuka_rsi_hal_module", "frameName": "flange"}}}
+checks = {
+    "flange-to-proxy": ({"object": {"objectName": "vgc10"}}, 0.0005),
+    "flange-to-tool": ({"frame": {"objectName": "vgc10", "frameName": "tool_frame"}}, 0.1005),
+}
+for name, (target, expected_z) in checks.items():
+    request = {"worldId": "world", "nodeA": flange, "nodeB": {"byName": target}}
+    try:
+        response = subprocess.run(
+            [str(Path.home() / "bin/grpcurl"), "-plaintext", "-max-time", "5",
+             "-protoset", sys.argv[1], "-d", json.dumps(request), "localhost:17080",
+             "intrinsic_proto.world.ObjectWorldService/GetTransform"],
+            check=True, capture_output=True, text=True,
+        )
+        pose = json.loads(response.stdout)["aTB"]
+        position = [pose["position"].get(axis, 0) for axis in "xyz"]
+        rotation = [pose["orientation"].get(axis, 0) for axis in "xyzw"]
+        x, y, z, w = rotation
+        actual = position + [x, y, z, abs(w)]
+        expected = [0, 0, expected_z, 0, 0, 0, 1]
+        if not all(math.isclose(a, b, rel_tol=0, abs_tol=1e-9) for a, b in zip(actual, expected)):
+            sys.exit(f"{name}: got {pose}, expected (0, 0, {expected_z}) m and identity rotation")
+    except subprocess.CalledProcessError as exc:
+        sys.exit(f"{name}: GetTransform failed in world: {exc.stderr.strip()}")
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        sys.exit(f"{name}: could not read GetTransform result: {exc}")
+    print(f"{name}: Z={position[2]:.4f} m, identity rotation")
+PY
+)
+```
+
+The check requires both deployed transforms within 1 nm in translation and checks the identity quaternion, accepting equivalent quaternion signs. An RPC failure prints the failing frame pair and the server error. Confirm that the M1 solution is running and that `inctl world print` lists its objects before retrying.
+
+### View the managed Gazebo scene
+
+Inside the Ubuntu guest, configure the OSRF APT repository using the [Gazebo Jetty Ubuntu instructions](https://gazebosim.org/docs/jetty/install_ubuntu/). The tested guest used the following CLI and GUI packages. Enable the Ubuntu Universe component if apt cannot find the QML packages.
+
+```bash
+sudo apt-get update
+sudo apt-get install \
+  gz-tools2 gz-transport15-cli=15.2.1-1~resolute \
+  gz-sim10-cli=10.7.0-1~resolute libgz-sim10-gui=10.7.0-1~resolute \
+  libgz-sim10-plugins-gui=10.7.0-1~resolute xauth \
+  qml6-module-qt-labs-platform qml6-module-qt-labs-settings \
+  qml6-module-qt5compat-graphicaleffects qml6-module-qtcore \
+  qml6-module-qtqml-models qml6-module-qtqml-workerscript \
+  qml6-module-qtquick qml6-module-qtquick-controls qml6-module-qtquick-dialogs \
+  qml6-module-qtquick-layouts qml6-module-qtquick-shapes qml6-module-qtquick-window
+```
+
+Recheck the managed Gazebo server from the guest:
 
 ```bash
 export GZ_PARTITION=intrinsic_sim
@@ -155,14 +229,24 @@ gz topic -e -t /world/default/pose/info -n 1
 gz topic -e -t /world/default/stats -n 1
 ```
 
-For visualization on the guest, map the shared meshes after the managed pod creates its host directory, then open the GUI on the managed partition:
+In the guest, map the meshes after the managed pod has created its shared host directory:
 
 ```bash
 sudo ln -s /tmp/service_volumes/intrinsic/gzserver-meshes /mnt/gzserver-meshes
-GZ_PARTITION=intrinsic_sim gz sim -g
 ```
 
-The managed GUI rendered the KUKA arm and blue proxy using the guest's Gazebo Jetty 10.7.0 GUI over trusted X11 forwarding on the loopback SSH tunnel. The screenshot and raw evidence stayed on the test host.
+From an X11 or Xwayland desktop terminal on the host, run this from the VM directory containing `ssh_key`. Use trusted X11 forwarding with this isolated guest. If the guest does not get a `DISPLAY`, check that host `DISPLAY` is set and that guest sshd permits `X11Forwarding`.
+
+```bash
+ssh -Y -i ssh_key -p 22042 -o UserKnownHostsFile="$PWD/known_hosts" \
+  -o StrictHostKeyChecking=accept-new ubuntu@127.0.0.1 '
+  test -n "$DISPLAY" || { echo "SSH did not forward an X11 display" >&2; exit 1; }
+  QT_QPA_PLATFORM=xcb LIBGL_ALWAYS_SOFTWARE=1 LP_NUM_THREADS=2 \
+    GZ_PARTITION=intrinsic_sim gz sim -g
+'
+```
+
+The managed GUI rendered the KUKA arm and blue proxy using this guest's Gazebo Jetty 10.7.0 GUI over trusted X11 forwarding. If the default camera opens far from the arm, zoom and orbit around the model at the grid origin. The screenshot and raw evidence stayed on the test host.
 
 ## Simulated arm motion
 
