@@ -20,7 +20,7 @@ Build a simulation-first Intrinsic Core learning application with a KUKA KR 10 R
 - Add or update an entry under [docs/decisions](docs/decisions/README.md) when a durable choice changes architecture, dependencies, robot/tool selection, simulation behavior, or project scope.
 - For **each commit**, add one record under [docs/changes](docs/changes/README.md), or update the record for that commit before committing. State the change, decision IDs (or “none”), verification, and remaining limits. A PR may use one record for the PR when its commits will be squash-merged; link the PR and list the decisions it contains.
 - Keep records truthful. Do not mark a simulation or integration test passed unless it ran.
-- Complete the [PR template](.github/PULL_REQUEST_TEMPLATE.md) when opening a PR.
+- Complete the [pull request template](.github/PULL_REQUEST_TEMPLATE.md) when opening a GitHub pull request.
 
 ## Documentation map
 

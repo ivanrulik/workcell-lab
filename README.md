@@ -8,6 +8,14 @@ A simulation-first learning project for building a small robotics application wi
 
 The goal is to learn the Intrinsic Core workflow in a workcell small enough to understand end to end: define assets and frames, deploy in simulation, execute a behavior tree, and verify the outcome. Each milestone should produce something observable and document what was learned. The application may later serve as a starting point for work, but this first version targets learning in simulation.
 
+## Planned use of Intrinsic Core
+
+- **Deployment and simulation.** Use the local Core runtime and its Bazel solution deployment workflow. Start from the KUKA KR 10 R1100-2 asset and ICON controller configuration documented in the upstream swap tutorial. OMTS is a reference solution, and its packaged KUKA cell is a stub.
+- **Application logic.** The upstream Python [Solution Building Library](https://github.com/intrinsic-ai/intrinsic-core/blob/main/.agents/skills/intrinsic-core-solution-building/SKILL.md) (`intrinsic.solutions`) is the reference API for connecting to the deployed solution, composing a behavior tree from installed skills, running it through the Executive, and querying ObjectWorld for frames and the final part pose. Core's motion planning and ICON control sit below the application layer. The exact motion skills and direct API dependencies will be selected during implementation.
+- **Vacuum tool.** Evaluate the Core suction-gripper interface or use a simulation adapter for vacuum commands, grasp indication, and simulated attachment and release. The VGC10 model and mounting transform are future work.
+
+The first implementation milestone will pin and verify a Core release. Today the repository contains documentation and workflow files only.
+
 ## Planned first run
 
 1. Start a local Intrinsic Core runtime and deploy the KUKA workcell in simulation.

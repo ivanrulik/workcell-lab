@@ -17,6 +17,7 @@ Keep these records short. They are navigation and evidence, not a copy of the di
 | Record | Change unit | Decisions |
 | --- | --- | --- |
 | [0001](0001-foundation.md) | Initial foundation commit | [0001](../decisions/0001-project-scope.md), [0002](../decisions/0002-robot-and-tool.md), [0003](../decisions/0003-simulation-fidelity.md) |
+| [0002](0002-github-publication.md) | Clarify Intrinsic Core scope and GitHub workflow | none |
 
 ## Template
 

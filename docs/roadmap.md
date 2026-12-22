@@ -1,8 +1,8 @@
 # Roadmap
 
-This roadmap is ordered for learning, not a promise that later features are already supported. Each milestone ends with a visible result and a short change record.
+The roadmap uses M for milestone. Each milestone ends with a visible result and a short change record.
 
-## M0 — Repository foundation (this commit)
+## M0 — Repository foundation
 
 - State the use case, scope, engineering principles, and documentation workflow.
 - Record initial robot, tool, and simulation decisions.
