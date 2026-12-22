@@ -1,0 +1,19 @@
+updates {
+  reparent_object {
+    object { by_name { object_name: "vgc10" } }
+    parent_frame {
+      by_name { object_name: "kuka_rsi_hal_module" frame_name: "flange" }
+    }
+  }
+}
+updates {
+  update_transform {
+    node_a { by_name { frame { object_name: "kuka_rsi_hal_module" frame_name: "flange" } } }
+    node_b { by_name { object { object_name: "vgc10" } } }
+    node_to_update { by_name { object { object_name: "vgc10" } } }
+    a_t_b {
+      position { z: 0.0005 }
+      orientation { w: 1 }
+    }
+  }
+}

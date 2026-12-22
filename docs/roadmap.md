@@ -47,6 +47,6 @@ The roadmap uses M for milestone. Each milestone ends with a visible result and 
 
 ## Current constraints
 
-- Intrinsic Core's getting-started path currently specifies Ubuntu 26.04 and substantial local resources. The repository foundation was authored on Omarchy, so runtime and simulation are **not yet verified** here.
-- The upstream KUKA swap tutorial demonstrates simulation, but the OMTS KUKA config is a stub. This project must make a complete cell configuration and verify it.
+- Intrinsic Core's getting-started path specifies Ubuntu 26.04 and substantial local resources. The Core runtime and ObjectWorld geometry checks ran in an isolated Ubuntu guest on Omarchy. See [M1 local simulation](m1-local-simulation.md) for the state of the Gazebo deployment.
+- The upstream KUKA swap tutorial demonstrates simulation. The OMTS KUKA config is a stub, so M1 stages a separate cell package using the upstream arm asset and KUKA ICON configuration.
 - VGC10 is a real product with vendor technical data and a STEP model, but an Intrinsic-specific VGC10 integration and exact KR 10 mounting assembly are **not yet verified**.

@@ -1,0 +1,9 @@
+metadata {
+  id {
+    package: "io.github.ivanrulik.workcell_lab"
+    name: "vgc10_proxy"
+  }
+  vendor { display_name: "Workcell Lab" }
+  display_name: "VGC10 envelope proxy"
+  documentation { description: "Box approximation using the OnRobot VGC10 datasheet dimensions." }
+}
