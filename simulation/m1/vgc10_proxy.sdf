@@ -1,0 +1,28 @@
+<?xml version="1.0"?>
+<sdf version="1.9" xmlns:intrinsic="https://intrinsic.ai/">
+  <model name="vgc10_proxy">
+    <link name="base_link">
+      <inertial>
+        <pose>0 0 0.05 0 0 0</pose>
+        <mass>0.814</mass>
+        <inertia>
+          <ixx>0.00135667</ixx>
+          <iyy>0.00137030</iyy>
+          <izz>0.00137030</izz>
+        </inertia>
+      </inertial>
+      <visual name="envelope">
+        <pose>0 0 0.05 0 0 0</pose>
+        <geometry><box><size>0.101 0.100 0.100</size></box></geometry>
+        <material><diffuse>0.1 0.45 0.65 1</diffuse></material>
+      </visual>
+      <collision name="envelope">
+        <pose>0 0 0.05 0 0 0</pose>
+        <geometry><box><size>0.101 0.100 0.100</size></box></geometry>
+      </collision>
+    </link>
+    <frame name="tool_frame" attached_to="base_link" intrinsic:create_attachment_entity="true">
+      <pose>0 0 0.1 0 0 0</pose>
+    </frame>
+  </model>
+</sdf>

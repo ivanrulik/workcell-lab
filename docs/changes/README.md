@@ -18,6 +18,8 @@ Keep these records short. They are navigation and evidence, not a copy of the di
 | --- | --- | --- |
 | [0001](0001-foundation.md) | Initial foundation commit | [0001](../decisions/0001-project-scope.md), [0002](../decisions/0002-robot-and-tool.md), [0003](../decisions/0003-simulation-fidelity.md) |
 | [0002](0002-github-publication.md) | Clarify Intrinsic Core scope and GitHub workflow | none |
+| [0003](0003-m1-local-simulation.md) | Start the local Intrinsic Core simulation | [0004](../decisions/0004-m1-core-and-proxy.md) |
+| [0004](0004-m1-verification-runbook.md) | Reproduce managed Gazebo viewing and frame checks | none |
 
 ## Template
 
