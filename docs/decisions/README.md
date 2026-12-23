@@ -13,6 +13,7 @@ Status values: **Accepted**, **Proposed**, **Superseded**. Keep a superseded rec
 | [0003](0003-simulation-fidelity.md) | Explicit vacuum simulation limits | Accepted |
 | [0004](0004-m1-core-and-proxy.md) | Intrinsic Core release and M1 tool geometry | Accepted |
 | [0005](0005-m2-vacuum-adapter.md) | M2 Gazebo vacuum adapter | Accepted |
+| [0006](0006-m3-reattach.md) | Reattach the retained Gazebo joint | Accepted |
 
 ## Template
 

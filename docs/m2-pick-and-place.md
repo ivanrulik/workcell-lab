@@ -1,5 +1,7 @@
 # M2 simulated vacuum pick-and-place
 
+This guide records the M2 verification and restart procedure. For the current runner's repeated-cycle behavior, see [M3 repeated cycles](m3-repeatable-cycles.md).
+
 M2 moves the orange workpiece from the source to the destination in the Intrinsic-managed Gazebo scene. A run passes when the part reaches the destination within tolerance, settles on its support, and the simulated arm returns to its home joint pose.
 
 ## Run it
