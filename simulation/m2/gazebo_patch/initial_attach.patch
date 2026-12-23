@@ -1,0 +1,14 @@
+diff --git a/src/systems/detachable_joint/DetachableJoint.cc b/src/systems/detachable_joint/DetachableJoint.cc
+--- a/src/systems/detachable_joint/DetachableJoint.cc
++++ b/src/systems/detachable_joint/DetachableJoint.cc
+@@ -57,3 +57,5 @@ void DetachableJoint::Configure(const Entity &_entity,
++  this->attachRequested = _sdf->Get<bool>("initial_attach", true).first;
++
+   if (_sdf->HasElement("parent_link"))
+   {
+     auto parentLinkName = _sdf->Get<std::string>("parent_link");
+@@ -400,2 +402,4 @@ GZ_ADD_PLUGIN(DetachableJoint,
+ GZ_ADD_PLUGIN_ALIAS(DetachableJoint,
+   "gz::sim::systems::DetachableJoint")
++GZ_ADD_PLUGIN_ALIAS(DetachableJoint,
++  "gz::sim::systems::WorkcellDetachableJoint")

@@ -125,22 +125,26 @@ def require_provider(endpoints, ip, topic):
         raise RuntimeError(f"Unexpected Gazebo endpoints for {topic}: {sorted(endpoints)}")
 
 
-def joint_state(expected, command, ip, command_topic=None):
+def joint_endpoints(ip, command_topic):
+    state_topic = JOINT_TOPIC + "/state"
+    publishers, subscribers = topic_endpoints(state_topic)
+    command_publishers, command_subscribers = topic_endpoints(command_topic)
+    if subscribers or command_publishers:
+        raise RuntimeError("Unexpected joint state subscriber or command publisher")
+    if publishers:
+        require_provider(publishers, ip, state_topic)
+    if command_subscribers:
+        require_provider(command_subscribers, ip, command_topic)
+    return publishers, command_subscribers
+
+
+def joint_state(expected, command, ip, command_topic):
     state_topic = JOINT_TOPIC + "/state"
     listener = None
     try:
-        publishers, subscribers = topic_endpoints(state_topic)
-        if subscribers:
-            raise RuntimeError("Unexpected joint state subscriber")
-        if command_topic is None:
-            if publishers:
-                raise RuntimeError("Unexpected joint state publisher before plugin install")
-        else:
-            require_provider(publishers, ip, state_topic)
-            command_publishers, command_subscribers = topic_endpoints(command_topic)
-            if command_publishers:
-                raise RuntimeError(f"Unexpected publisher on {command_topic}")
-            require_provider(command_subscribers, ip, command_topic)
+        publishers, command_subscribers = joint_endpoints(ip, command_topic)
+        require_provider(publishers, ip, state_topic)
+        require_provider(command_subscribers, ip, command_topic)
         listener = subprocess.Popen(
             ["gz", "topic", "-e", "-n", "1", "-t", state_topic, "--json-output"],
             env=GAZEBO, stdout=subprocess.PIPE, text=True)
@@ -172,21 +176,34 @@ def joint_state(expected, command, ip, command_topic=None):
 
 
 def attach_joint(parent, reuse, ip):
-    if reuse:
-        joint_command("attached", "attach", ip)
-        return
-    # Gazebo 10.5 attaches on system load, so add it only after the grasp gate.
-    xml = (f"<parent_link>tool0</parent_link><child_model>{PART}</child_model>"
-           "<child_link>body</child_link>"
-           f"<attach_topic>{JOINT_TOPIC}/attach</attach_topic>"
-           f"<detach_topic>{JOINT_TOPIC}/detach</detach_topic>"
-           f"<output_topic>{JOINT_TOPIC}/state</output_topic>")
-    joint_state("attached", lambda: service(
-        "entity/system/add", "EntityPlugin_V",
-        f'entity {{id: {parent["id"]}}} plugins {{'
-        'name: "gz::sim::systems::DetachableJoint" '
-        'filename: "static://gz::sim::systems::DetachableJoint" '
-        f'innerxml: {json.dumps(xml)}}}'), ip)
+    if not reuse:
+        # The distinct alias prevents an unpatched server from silently auto-attaching.
+        plugin = "gz::sim::systems::WorkcellDetachableJoint"
+        xml = (f"<parent_link>tool0</parent_link><child_model>{PART}</child_model>"
+               "<child_link>body</child_link><initial_attach>false</initial_attach>"
+               f"<attach_topic>{JOINT_TOPIC}/attach</attach_topic>"
+               f"<detach_topic>{JOINT_TOPIC}/detach</detach_topic>"
+               f"<output_topic>{JOINT_TOPIC}/state</output_topic>")
+        attach_topic = JOINT_TOPIC + "/attach"
+        try:
+            if any(joint_endpoints(ip, attach_topic)):
+                raise RuntimeError("Joint endpoints already exist before plugin install")
+            service("entity/system/add", "EntityPlugin_V",
+                    f'entity {{id: {parent["id"]}}} plugins {{'
+                    f'name: "{plugin}" filename: "static://{plugin}" '
+                    f'innerxml: {json.dumps(xml)}}}')
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                if all(joint_endpoints(ip, attach_topic)):
+                    break
+                time.sleep(0.1)
+            else:
+                raise RuntimeError("Detached joint endpoints did not appear")
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+            raise RuntimeError(
+                f"Joint installation not confirmed ({exc}); restart required before further motion"
+            ) from exc
+    joint_command("attached", "attach", ip)
 
 
 def joint_command(expected, command, ip):

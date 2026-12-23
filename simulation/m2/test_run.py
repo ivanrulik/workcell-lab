@@ -59,10 +59,13 @@ class VerificationTests(unittest.TestCase):
                 self.subTest(state=state),
                 patch.object(m2.subprocess, "Popen", return_value=listener),
                 patch.object(m2.select, "select", return_value=([], [], [])),
-                patch.object(m2, "topic_endpoints", side_effect=[(set(), set()), (set(), {"local"})]),
+                patch.object(m2, "topic_endpoints", side_effect=[
+                    ({"tcp://10.0.0.1:42"}, set()), (set(), {"tcp://10.0.0.1:42"}),
+                    ({"tcp://10.0.0.1:42"}, {"local"}),
+                ]),
             ):
                 with self.assertRaisesRegex(RuntimeError, "restart required before further motion"):
-                    m2.joint_state(state, command, "10.0.0.1")
+                    m2.joint_state(state, command, "10.0.0.1", "/command")
                 command.assert_called_once()
                 listener.terminate.assert_called_once()
 
@@ -75,16 +78,19 @@ class VerificationTests(unittest.TestCase):
                 self.subTest(exited=exited),
                 patch.object(m2.subprocess, "Popen", return_value=listener),
                 patch.object(m2.select, "select", return_value=([listener.stdout], [], [])),
-                patch.object(m2, "topic_endpoints", side_effect=[(set(), set()), (set(), {"local"})]),
+                patch.object(m2, "topic_endpoints", side_effect=[
+                    ({"tcp://10.0.0.1:42"}, set()), (set(), {"tcp://10.0.0.1:42"}),
+                    ({"tcp://10.0.0.1:42"}, {"local"}),
+                ]),
             ):
                 with self.assertRaisesRegex(RuntimeError, "before command"):
-                    m2.joint_state("attached", command, "10.0.0.1")
+                    m2.joint_state("attached", command, "10.0.0.1", "/attach")
                 command.assert_not_called()
 
     def test_mismatched_joint_endpoints_prevent_command(self):
         local = {"tcp://10.0.0.1:42"}
         foreign = {"tcp://10.0.0.2:42"}
-        for snapshots in ([(foreign, set())], [(local, set()), (set(), foreign)]):
+        for snapshots in ([(foreign, set()), (set(), local)], [(local, set()), (set(), foreign)]):
             command = Mock()
             with patch.object(m2, "topic_endpoints", side_effect=snapshots):
                 with self.assertRaisesRegex(RuntimeError, "Unexpected Gazebo endpoints"):
@@ -165,6 +171,40 @@ class VerificationTests(unittest.TestCase):
                     m2.reusable_part(marker, "10.0.0.1")
             with patch.object(m2, "poses", return_value={m2.PART: {"id": 42}}):
                 self.assertEqual(m2.reusable_part(marker, "10.0.0.1"), 42)
+
+    def test_first_grasp_installs_detached_before_explicit_attach(self):
+        provider = {"tcp://10.0.0.1:42"}
+        with (
+            patch.object(m2, "service") as service,
+            patch.object(m2, "joint_endpoints", create=True,
+                         side_effect=[(set(), set()), (provider, provider)]) as endpoints,
+            patch.object(m2, "joint_state",
+                         side_effect=lambda _expected, command, _ip: command()),
+            patch.object(m2, "joint_command") as joint_command,
+        ):
+            calls = Mock()
+            calls.attach_mock(endpoints, "endpoints")
+            calls.attach_mock(service, "service")
+            calls.attach_mock(joint_command, "command")
+            m2.attach_joint({"id": 4}, reuse=False, ip="10.0.0.1")
+        self.assertEqual([entry[0] for entry in calls.mock_calls],
+                         ["endpoints", "service", "endpoints", "command"])
+        spec = service.call_args.args[2]
+        self.assertIn("WorkcellDetachableJoint", spec)
+        self.assertIn("<initial_attach>false</initial_attach>", spec)
+        joint_command.assert_called_once_with("attached", "attach", "10.0.0.1")
+
+    def test_first_grasp_discovery_failure_never_sends_attach(self):
+        with (
+            patch.object(m2, "service") as service,
+            patch.object(m2, "joint_endpoints",
+                         side_effect=[(set(), set()), RuntimeError("foreign provider")]),
+            patch.object(m2, "joint_command") as joint_command,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "restart required"):
+                m2.attach_joint({"id": 4}, reuse=False, ip="10.0.0.1")
+        service.assert_called_once()
+        joint_command.assert_not_called()
 
     @patch.object(m2, "joint_command")
     @patch.object(m2, "service")
