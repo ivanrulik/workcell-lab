@@ -2,9 +2,12 @@
 """Run one M2 demonstration in the Intrinsic-managed Gazebo world."""
 
 import argparse
+from contextlib import contextmanager
 import json
 import math
 import os
+import re
+import select
 from pathlib import Path
 import subprocess
 import tempfile
@@ -30,19 +33,26 @@ def run(*args, env=None):
     return subprocess.check_output(args, env=env, text=True, timeout=12)
 
 
+def finite_fields(values, axes):
+    # Gazebo protobuf JSON omits zero-valued scalars, but the vector must exist.
+    result = tuple(values.get(axis, 0.0) for axis in axes)
+    if not all(type(value) in (int, float) and math.isfinite(value) for value in result):
+        raise RuntimeError(f"Invalid Gazebo telemetry: {values}")
+    return result
+
+
 def position(pose):
-    return tuple(pose.get("position", {}).get(axis, 0.0) for axis in "xyz")
+    return finite_fields(pose["position"], "xyz")
 
 
 def poses():
     result = run("gz", "topic", "-e", "-n", "1", "-t", WORLD + "/pose/info",
                  "--json-output", env=GAZEBO)
-    return {pose["name"]: pose for pose in json.loads(result)["pose"] if "name" in pose}
+    return {pose["name"]: pose for pose in json.loads(result.strip().splitlines()[-1])["pose"] if "name" in pose}
 
 
 def tip(pose):
-    q = pose["orientation"]
-    x, y, z, w = (q.get(axis, 0.0) for axis in "xyzw")
+    x, y, z, w = quaternion(pose)
     direction = (2 * (x * z + y * w), 2 * (y * z - x * w), 1 - 2 * (x*x + y*y))
     center = tuple(p + TOOL_OFFSET * d for p, d in zip(position(pose), direction))
     return center, direction
@@ -84,17 +94,30 @@ def spawn_part(point):
 
 
 def joint_state(expected, command):
+    state_topic = JOINT_TOPIC + "/state"
+    if "Subscribers [" in run("gz", "topic", "-i", "-t", state_topic, env=GAZEBO):
+        raise RuntimeError("Unexpected joint state subscriber; restart required before further motion")
     listener = subprocess.Popen(
-        ["gz", "topic", "-e", "-n", "1", "-t", JOINT_TOPIC + "/state",
+        ["gz", "topic", "-e", "-n", "1", "-t", state_topic,
          "--json-output"], env=GAZEBO, stdout=subprocess.PIPE, text=True)
     try:
-        time.sleep(0.3)
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            info = run("gz", "topic", "-i", "-t", state_topic, env=GAZEBO)
+            if "Subscribers [" in info:
+                break
+            if listener.poll() is not None:
+                raise RuntimeError("Gazebo state listener exited before discovery")
+        else:
+            raise RuntimeError("Gazebo state listener was not discovered")
         command()
         output, _ = listener.communicate(timeout=8)
-        if not output or json.loads(output).get("data") != expected:
+        if not output or json.loads(output.strip().splitlines()[-1]).get("data") != expected:
             raise RuntimeError(f"Expected Gazebo joint {expected}, received {output!r}")
-    except subprocess.TimeoutExpired as exc:
-        raise RuntimeError(f"Gazebo did not confirm joint {expected}") from exc
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        raise RuntimeError(
+            f"Joint {expected} not confirmed ({exc}); restart required before further motion"
+        ) from exc
     finally:
         if listener.poll() is None:
             listener.terminate()
@@ -123,7 +146,11 @@ def detach_joint():
 
 
 def quaternion(pose):
-    return tuple(pose["orientation"].get(axis, 0.0) for axis in "xyzw")
+    result = finite_fields(pose["orientation"], "xyzw")
+    norm = math.hypot(*result)
+    if not math.isclose(norm, 1.0, abs_tol=1e-3):
+        raise RuntimeError(f"Invalid Gazebo orientation: {result}")
+    return tuple(value / norm for value in result)
 
 
 def multiply(a, b):
@@ -152,29 +179,82 @@ def check_near(actual, expected, label):
         raise RuntimeError(f"{label}: expected {expected}, measured {actual}")
 
 
-def require_simulation():
-    def pod(name):
-        data = json.loads(run("kubectl", "-n", "app-resources", "get", "pod", name, "-o", "json"))
-        if not all(item["ready"] for item in data["status"]["containerStatuses"]):
-            raise RuntimeError(f"{name} is not ready")
-        return data["spec"]["containers"][0]
+KUBE = ("kubectl", "--kubeconfig", str(Path.home() / ".kube/config"))
+PODS = (*KUBE, "-n", "app-resources")
 
-    gazebo = pod("rs-gazebo-simulator-0")
-    hal = pod("rs-kuka-rsi-hal-module-0")
-    pod("rs-icon-0")
-    logs = run("kubectl", "-n", "app-resources", "logs", "rs-gazebo-simulator-0")
-    if ("asset_simulation_server_main" not in " ".join(gazebo["args"])
-            or "gazebo_hwm_stub_image" not in hal["image"]
-            or "Initialized GazeboHWM" not in logs or "Starting Icon tick" not in logs):
+
+def ready_pod(name):
+    data = json.loads(run(*PODS, "get", "pod", name, "-o", "json"))
+    expected = data["spec"]["containers"]
+    actual = data["status"]["containerStatuses"]
+    if data["metadata"].get("deletionTimestamp") or not actual or len(actual) != len(expected) or not all(
+            item["ready"] for item in actual):
+        raise RuntimeError(f"{name} is not ready")
+    return data
+
+
+def instance(pod):
+    return pod["metadata"]["uid"], pod["status"]["containerStatuses"][0]["containerID"]
+
+
+def require_simulation():
+    api = run(*KUBE, "config", "view", "--minify", "-o", "json")
+    if json.loads(api)["clusters"][0]["cluster"]["server"] != "https://127.0.0.1:6443":
+        raise RuntimeError("Expected the isolated guest's local k3s API")
+    gazebo = ready_pod("rs-gazebo-simulator-0")
+    hal = ready_pod("rs-kuka-rsi-hal-module-0")
+    icon = ready_pod("rs-icon-0")
+    node = run(*KUBE, "get", "nodes", "-o", "json")
+    if [item["metadata"]["name"] for item in json.loads(node)["items"]] != ["workcell-lab-m1"]:
+        raise RuntimeError("Expected a single isolated workcell-lab-m1 node")
+    specs = [pod["spec"] for pod in (gazebo, hal, icon)]
+    if any(spec["nodeName"] != "workcell-lab-m1" for spec in specs):
+        raise RuntimeError("Simulator and ICON must be on the isolated guest node")
+    for spec in (specs[0], specs[2]):
+        if not any(volume.get("hostPath", {}).get("path") == "/tmp/intrinsic_icon"
+                   for volume in spec["volumes"]):
+            raise RuntimeError("Simulator and ICON must share the guest HAL socket directory")
+    logs = run(*PODS, "logs", "rs-gazebo-simulator-0")
+    if ("asset_simulation_server_main" not in " ".join(specs[0]["containers"][0]["args"])
+            or "gazebo_hwm_stub_image" not in specs[1]["containers"][0]["image"]
+            or "Initialized GazeboHWM" not in logs or "Starting Icon tick" not in logs
+            or "kuka_rsi_hal_module, icon:icon" not in logs):
         raise RuntimeError("Cannot prove ICON is connected to managed Gazebo")
+    ip = gazebo["status"]["podIP"]
+    for channel, name in (("topic", "/pose/info"), ("service", "/entity/system/add"),
+                          ("service", "/create"), ("service", "/remove")):
+        info = run("gz", channel, "-i", "-" + ("t" if channel == "topic" else "s"),
+                   WORLD + name, env=GAZEBO)
+        hosts = re.findall(r"tcp://([^: ]+):[0-9]+", info.split("Subscribers [")[0])
+        if set(hosts) != {ip}:
+            raise RuntimeError(f"Cannot bind {name} to verified Gazebo pod IP {ip}: {info.strip()}")
     scene = poses()
-    if "tool0" not in scene or "vgc10" not in scene:
+    if not {"tool0", "vgc10", "kuka_rsi_hal_module"} <= scene.keys():
         raise RuntimeError("The managed M1 scene is missing the KUKA tool or proxy")
-    print("Verified managed Gazebo HAL stub and KUKA proxy.", flush=True)
+    print(f"Verified Gazebo HAL stub, Gazebo {instance(gazebo)}, ICON {instance(icon)}", flush=True)
+    return gazebo, icon
+
+
+@contextmanager
+def icon_endpoint(icon):
+    command = (*PODS, "port-forward", "--address", "127.0.0.1", "pod/" + icon["metadata"]["name"], ":9090")
+    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as tunnel:
+        try:
+            if not select.select([tunnel.stdout], [], [], 10)[0]:
+                raise RuntimeError("Timed out binding verified ICON pod")
+            message = tunnel.stdout.readline()
+            match = re.fullmatch(r"Forwarding from (127\.0\.0\.1:[0-9]+) -> 9090\n", message)
+            if not match or instance(ready_pod("rs-icon-0")) != instance(icon):
+                raise RuntimeError(f"Could not bind verified ICON pod: {message.strip()}")
+            yield match[1]
+        finally:
+            tunnel.terminate()
+            tunnel.wait(timeout=5)
 
 
 class Arm:
-    def __init__(self, grpcurl, descriptor):
+    def __init__(self, grpcurl, descriptor, endpoint):
+        self.endpoint = endpoint
         self.command = [grpcurl, "-plaintext", "-protoset", descriptor,
                         "-H", "x-resource-instance-name: icon"]
         self.session = None
@@ -183,20 +263,23 @@ class Arm:
         status = self.rpc("GetStatus")
         if status.get("sessions") or status["partStatus"]["arm"]["operationalStatus"]["state"] != "ENABLED":
             raise RuntimeError("Simulated arm must be enabled and have no active ICON session")
-        if len(self.joints(status)) != 6:
-            raise RuntimeError("Expected six KUKA joints")
+        self.joints(status)
 
     def rpc(self, name, request=None):
         return json.loads(run(*self.command, "-max-time", "5", "-d", json.dumps(request or {}),
-                              "localhost:17080", ICON + name))
+                              self.endpoint, ICON + name))
 
     @staticmethod
     def joints(status):
-        return [entry.get("positionSensed", 0) for entry in status["partStatus"]["arm"]["jointStates"]]
+        entries = status["partStatus"]["arm"]["jointStates"]
+        values = [entry["positionSensed"] for entry in entries]
+        if len(values) != 6 or not all(type(value) in (float, int) and math.isfinite(value) for value in values):
+            raise RuntimeError(f"Expected six finite sensed KUKA joints, got {values}")
+        return values
 
     def __enter__(self):
         self.session = subprocess.Popen(
-            self.command + ["-max-time", "120", "-d", "@", "localhost:17080", ICON + "OpenSession"],
+            self.command + ["-max-time", "120", "-d", "@", self.endpoint, ICON + "OpenSession"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
         try:
             self.request({"initialSessionData": {"allocateParts": {"part": ["arm"]}}})
@@ -272,7 +355,12 @@ def sequence(*children):
     return True
 
 
-def cycle(arm, miss):
+def attempt_marker(gazebo):
+    uid, container_id = instance(gazebo)
+    return Path.home() / ".local/state/workcell-lab/m2" / f"{uid}-{container_id.split('://')[-1]}"
+
+
+def cycle(arm, miss, marker):
     def joints_at(yaw, lift=0):
         return [yaw, -math.pi / 2, math.pi / 2 - lift, 0, math.pi / 2 + lift, 0]
 
@@ -287,7 +375,7 @@ def cycle(arm, miss):
     initial = (SOURCE[0], SOURCE[1] + 0.100, SOURCE[2]) if miss else SOURCE
     print(f"Gazebo world frames: source={SOURCE}, destination={DESTINATION}, "
           f"home_joints={HOME_JOINTS}", flush=True)
-    if JOINT_TOPIC + "/state" in run("gz", "topic", "-l", env=GAZEBO).splitlines():
+    if marker.exists() or JOINT_TOPIC + "/state" in run("gz", "topic", "-l", env=GAZEBO).splitlines():
         raise RuntimeError("M2 joint system already loaded; restart the managed scene before another run")
     arm.add_actions(goals)
     spawn_part(initial)
@@ -313,6 +401,9 @@ def cycle(arm, miss):
         print(f"Vacuum on: distal face {center}, workpiece top {top}", flush=True)
         if math.dist(center, top) > POSE_TOLERANCE or direction[2] > -0.996:
             return False
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        with marker.open("x"):
+            pass
         attach_joint(scene["kuka_rsi_hal_module"])
         attachment = relative_pose(poses())
         return True
@@ -335,17 +426,7 @@ def cycle(arm, miss):
         attachment = None
 
     def verify():
-        scene = poses()
-        final = position(scene[PART])
-        rotation = quaternion(scene[PART])
-        expected_rotation = (0, 0, math.sin(-SWEEP / 2), math.cos(SWEEP / 2))
-        if angle_between(rotation, expected_rotation) > math.radians(3):
-            raise RuntimeError(f"Final orientation differs from destination yaw: {rotation}")
-        check_near(final, DESTINATION, "final position in Gazebo world")
-        separation = math.dist(tip(scene["tool0"])[0], final)
-        time.sleep(0.5)
-        if math.dist(position(poses()[PART]), final) > 0.001 or separation < 0.075:
-            raise RuntimeError("Release check failed: workpiece did not settle away from the tool")
+        final, rotation, separation = settled_placement(poses)
         print(f"PASS final part center {final} m, orientation {rotation}; "
               f"release verified after return home (tool separation {separation:.4f} m)", flush=True)
 
@@ -358,13 +439,35 @@ def cycle(arm, miss):
         raise RuntimeError("Grasp unconfirmed; transfer skipped, arm returned home")
 
 
+def settled_placement(sample):
+    expected_rotation = (0, 0, math.sin(-SWEEP / 2), math.cos(SWEEP / 2))
+    baseline = None
+    for index in range(5):
+        if index:
+            time.sleep(0.125)
+        scene = sample()
+        final = position(scene[PART])
+        rotation = quaternion(scene[PART])
+        separation = math.dist(tip(scene["tool0"])[0], final)
+        check_near(final, DESTINATION, "settled position in Gazebo world")
+        if angle_between(rotation, expected_rotation) > math.radians(3):
+            raise RuntimeError(f"Settled orientation differs from destination yaw: {rotation}")
+        if separation < 0.075:
+            raise RuntimeError("Settled box is too close to the tool")
+        if baseline is None:
+            baseline = final, rotation
+        elif math.dist(final, baseline[0]) > 0.001 or angle_between(rotation, baseline[1]) > math.radians(0.5):
+            raise RuntimeError("Box translation or rotation did not settle")
+    return final, rotation, separation
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--core", type=Path, default=Path.home() / "intrinsic-core")
     parser.add_argument("--grpcurl", default=str(Path.home() / "bin/grpcurl"))
     parser.add_argument("--miss", action="store_true", help="offset the part and expect no transfer")
     args = parser.parse_args()
-    require_simulation()
+    gazebo, icon = require_simulation()
     with tempfile.TemporaryDirectory() as scratch:
         descriptor = str(Path(scratch) / "icon.protoset")
         core = args.core.resolve()
@@ -374,8 +477,17 @@ def main():
             "--include_imports", "--descriptor_set_out=" + descriptor,
             str(core / "intrinsic_apis/intrinsic/icon/proto/v1/service.proto"),
             str(core / "intrinsic_apis/intrinsic/icon/actions/point_to_point_move.proto"))
-        with Arm(args.grpcurl, descriptor) as arm:
-            cycle(arm, args.miss)
+        with icon_endpoint(icon) as endpoint:
+            if instance(ready_pod("rs-gazebo-simulator-0")) != instance(gazebo):
+                raise RuntimeError("Gazebo restarted during endpoint verification")
+            with Arm(args.grpcurl, descriptor, endpoint) as arm:
+                marker = attempt_marker(gazebo)
+                try:
+                    cycle(arm, args.miss, marker)
+                except (RuntimeError, ValueError, OSError, KeyError, subprocess.SubprocessError) as exc:
+                    if marker.exists() and "restart required" not in str(exc):
+                        raise RuntimeError(f"{exc}; restart required before retrying this scene") from exc
+                    raise
 
 
 if __name__ == "__main__":

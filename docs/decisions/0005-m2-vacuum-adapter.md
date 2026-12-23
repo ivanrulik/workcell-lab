@@ -12,6 +12,8 @@ M1 supplies a geometry-only VGC10 proxy. The pinned Core suction wrapper skips t
 
 Use Core ICON for motion and the stock, statically registered Gazebo DetachableJoint for the one designated part. Core 20261022.0 builds its managed server against Gazebo Sim 10.5.0. The guest's 10.7.0 GUI is a separate client. The managed version attaches by default on plugin load, so delay loading the system into the KUKA model until the geometric gate passes. Wait for the simulator state events before lifting and retracting. This keeps the existing M1 deployment and avoids adding contact-based gripper configuration or a hardware service.
 
+Bind motion to the verified ICON pod with a temporary local port-forward inside the isolated guest. Check the managed Gazebo providers against the simulator pod and keep a per-container attempt marker so a lost state event or missed topic discovery cannot silently enable another cycle in the same scene.
+
 ## Consequences
 
 Gazebo simulates the rigid carry, gravity and support contact. The proximity gate and rigid joint approximate ideal attachment, with no vacuum pressure, seal dynamics or force-dependent failure. The box stays outside Core's ObjectWorld and collision planning. The plugin persists after release, so a fresh managed scene is required before another nominal cycle.

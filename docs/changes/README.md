@@ -21,6 +21,7 @@ Keep these records short. They are navigation and evidence, not a copy of the di
 | [0003](0003-m1-local-simulation.md) | Start the local Intrinsic Core simulation | [0004](../decisions/0004-m1-core-and-proxy.md) |
 | [0004](0004-m1-verification-runbook.md) | Reproduce managed Gazebo viewing and frame checks | none |
 | [0005](0005-m2-pick-and-place.md) | Simulate one vacuum pick-and-place cycle | [0005](../decisions/0005-m2-vacuum-adapter.md) |
+| [0006](0006-m2-verification.md) | Bind and verify the M2 simulation cycle | [0005](../decisions/0005-m2-vacuum-adapter.md) |
 
 ## Template
 
