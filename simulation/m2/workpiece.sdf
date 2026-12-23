@@ -1,0 +1,18 @@
+<?xml version="1.0"?>
+<sdf version="1.9">
+  <model name="m2_workpiece">
+    <link name="body">
+      <inertial>
+        <mass>0.10</mass>
+        <inertia><ixx>0.0000602</ixx><iyy>0.0000602</iyy><izz>0.00009375</izz></inertia>
+      </inertial>
+      <visual name="orange_box">
+        <geometry><box><size>0.075 0.075 0.040</size></box></geometry>
+        <material><ambient>1 0.32 0.04 1</ambient><diffuse>1 0.32 0.04 1</diffuse></material>
+      </visual>
+      <collision name="box">
+        <geometry><box><size>0.075 0.075 0.040</size></box></geometry>
+      </collision>
+    </link>
+  </model>
+</sdf>

@@ -29,6 +29,7 @@ See the [roadmap](docs/roadmap.md) for milestones and acceptance criteria. No ph
 
 - [Engineering principles](docs/engineering-principles.md) govern design and review.
 - [M1 local simulation](docs/m1-local-simulation.md) records the pinned setup, workcell geometry, and verification.
+- [M2 simulated pick-and-place](docs/m2-pick-and-place.md) gives the run command, acceptance checks and simulation limits.
 - [Decisions](docs/decisions/README.md) explain durable choices and their tradeoffs.
 - [Change records](docs/changes/README.md) connect each commit or PR to decisions and verification.
 - [Agent guidance](AGENTS.md) describes the repository workflow for contributors and coding agents.

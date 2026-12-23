@@ -12,6 +12,7 @@ Status values: **Accepted**, **Proposed**, **Superseded**. Keep a superseded rec
 | [0002](0002-robot-and-tool.md) | KUKA KR 10 R1100-2 and OnRobot VGC10 | Accepted |
 | [0003](0003-simulation-fidelity.md) | Explicit vacuum simulation limits | Accepted |
 | [0004](0004-m1-core-and-proxy.md) | Intrinsic Core release and M1 tool geometry | Accepted |
+| [0005](0005-m2-vacuum-adapter.md) | M2 Gazebo vacuum adapter | Accepted |
 
 ## Template
 
