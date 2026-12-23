@@ -8,4 +8,6 @@ Use the pinned Gazebo 10.5.0 DetachableJoint attach topic after the initial lazy
 
 This extends the one-cycle operating limit in [Decision 0005](0005-m2-vacuum-adapter.md). Uncertain state still requires a restart. No pressure model or collision planner is introduced.
 
+Use ID-only pose writes, verify the box before and after reset, and bind joint endpoints to the verified Gazebo pod. Establish a live one-event listener before commanding a transition. The stock event lacks request correlation, so the runner requires exclusive joint control.
+
 - [Gazebo Sim 10 DetachableJoint](https://gazebosim.org/api/sim/10/classgz_1_1sim_1_1systems_1_1DetachableJoint.html)

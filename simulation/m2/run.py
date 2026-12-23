@@ -72,8 +72,19 @@ def create_model(sdf, point):
             f'pose {{position {{x: {x} y: {y} z: {z}}} orientation {{w: 1}}}}')
 
 
-def spawn_part(point):
+def checked_part(scene, expected_id):
+    part = scene.get(PART)
+    if part is None or part["id"] != expected_id:
+        raise RuntimeError("Workpiece identity changed; restart required")
+    return part
+
+
+def spawn_part(point, retained):
     scene = poses()
+    existing = scene.get(PART)
+    if retained is not None:
+        checked_part(scene, retained)
+    expected_id = existing["id"] if existing is not None else None
     for name, station, width in (("source", SOURCE, 0.32), ("destination", DESTINATION, 0.14)):
         model = f"m2_{name}_support"
         if model not in scene:
@@ -82,17 +93,19 @@ def spawn_part(point):
                          f'<link name="support"><collision name="top">{box}</collision>'
                          f'<visual name="top">{box}</visual></link></model></sdf>',
                          (station[0], station[1], station[2] - 0.04))
-    if PART in scene:
+    if expected_id is not None:
+        checked_part(poses(), expected_id)
         x, y, z = point
         # Reset only before approach, while the joint is confirmed detached.
-        service("set_pose", "Pose", f'name: "{PART}" position {{x: {x} y: {y} z: {z + 0.001}}} '
+        service("set_pose", "Pose", f'id: {expected_id} position {{x: {x} y: {y} z: {z + 0.001}}} '
                 'orientation {w: 1}')
     else:
         sdf = Path(__file__).with_name("workpiece.sdf").read_text()
         create_model(sdf, (point[0], point[1], point[2] + 0.001))
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
-        part = poses().get(PART)
+        scene = poses()
+        part = checked_part(scene, expected_id) if expected_id is not None else scene.get(PART)
         if part is not None and math.dist(position(part), point) <= 0.002 and (
                 angle_between(quaternion(part), (0, 0, 0, 1)) <= math.radians(1)):
             print(f"Source reset: part {part['id']} at {position(part)}", flush=True)
@@ -100,41 +113,67 @@ def spawn_part(point):
     raise RuntimeError("Detached workpiece did not reset at source")
 
 
-def joint_state(expected, command):
+def topic_endpoints(topic):
+    info = run("gz", "topic", "-i", "-t", topic, env=GAZEBO)
+    publishers, _, subscribers = info.partition("Subscribers [")
+    addresses = r"tcp://[^: \n]+:[0-9]+"
+    return set(re.findall(addresses, publishers)), set(re.findall(addresses, subscribers))
+
+
+def require_provider(endpoints, ip, topic):
+    if not endpoints or {address.rsplit(":", 1)[0] for address in endpoints} != {f"tcp://{ip}"}:
+        raise RuntimeError(f"Unexpected Gazebo endpoints for {topic}: {sorted(endpoints)}")
+
+
+def joint_state(expected, command, ip, command_topic=None):
     state_topic = JOINT_TOPIC + "/state"
-    if "Subscribers [" in run("gz", "topic", "-i", "-t", state_topic, env=GAZEBO):
-        raise RuntimeError("Unexpected joint state subscriber; restart required before further motion")
-    listener = subprocess.Popen(
-        ["gz", "topic", "-e", "-n", "1", "-t", state_topic,
-         "--json-output"], env=GAZEBO, stdout=subprocess.PIPE, text=True)
+    listener = None
     try:
+        publishers, subscribers = topic_endpoints(state_topic)
+        if subscribers:
+            raise RuntimeError("Unexpected joint state subscriber")
+        if command_topic is None:
+            if publishers:
+                raise RuntimeError("Unexpected joint state publisher before plugin install")
+        else:
+            require_provider(publishers, ip, state_topic)
+            command_publishers, command_subscribers = topic_endpoints(command_topic)
+            if command_publishers:
+                raise RuntimeError(f"Unexpected publisher on {command_topic}")
+            require_provider(command_subscribers, ip, command_topic)
+        listener = subprocess.Popen(
+            ["gz", "topic", "-e", "-n", "1", "-t", state_topic, "--json-output"],
+            env=GAZEBO, stdout=subprocess.PIPE, text=True)
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
-            info = run("gz", "topic", "-i", "-t", state_topic, env=GAZEBO)
-            if "Subscribers [" in info:
+            current_publishers, subscribers = topic_endpoints(state_topic)
+            if current_publishers != publishers or len(subscribers) > 1:
+                raise RuntimeError("Joint discovery changed while arming the listener")
+            if listener.poll() is not None or select.select([listener.stdout], [], [], 0)[0]:
+                raise RuntimeError("Joint listener exited or received data before command")
+            if subscribers:
                 break
-            if listener.poll() is not None:
-                raise RuntimeError("Gazebo state listener exited before discovery")
         else:
             raise RuntimeError("Gazebo state listener was not discovered")
         command()
         output, _ = listener.communicate(timeout=8)
-        if not output or json.loads(output.strip().splitlines()[-1]).get("data") != expected:
+        if listener.returncode != 0 or not output or json.loads(output).get("data") != expected:
             raise RuntimeError(f"Expected Gazebo joint {expected}, received {output!r}")
+        require_provider(topic_endpoints(state_topic)[0], ip, state_topic)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
         raise RuntimeError(
             f"Joint {expected} not confirmed ({exc}); restart required before further motion"
         ) from exc
     finally:
-        if listener.poll() is None:
+        if listener is not None and listener.poll() is None:
             listener.terminate()
             listener.communicate()
     print(f"Gazebo fixed joint: {expected}", flush=True)
 
 
-def attach_joint(parent, reuse):
+def attach_joint(parent, reuse, ip):
     if reuse:
-        joint_command("attached", "attach")
+        joint_command("attached", "attach", ip)
         return
     # Gazebo 10.5 attaches on system load, so add it only after the grasp gate.
     xml = (f"<parent_link>tool0</parent_link><child_model>{PART}</child_model>"
@@ -147,12 +186,13 @@ def attach_joint(parent, reuse):
         f'entity {{id: {parent["id"]}}} plugins {{'
         'name: "gz::sim::systems::DetachableJoint" '
         'filename: "static://gz::sim::systems::DetachableJoint" '
-        f'innerxml: {json.dumps(xml)}}}'))
+        f'innerxml: {json.dumps(xml)}}}'), ip)
 
 
-def joint_command(expected, command):
-    joint_state(expected, lambda: run("gz", "topic", "-t", JOINT_TOPIC + "/" + command,
-                                         "-m", "gz.msgs.Empty", "-p", "", env=GAZEBO))
+def joint_command(expected, command, ip):
+    topic = JOINT_TOPIC + "/" + command
+    joint_state(expected, lambda: run("gz", "topic", "-t", topic,
+                                      "-m", "gz.msgs.Empty", "-p", "", env=GAZEBO), ip, topic)
 
 
 def quaternion(pose):
@@ -370,7 +410,7 @@ def attempt_marker(gazebo):
     return Path.home() / ".local/state/workcell-lab/m2" / f"{uid}-{container_id.split('://')[-1]}"
 
 
-def reusable_part(marker):
+def reusable_part(marker, ip):
     topics = run("gz", "topic", "-l", env=GAZEBO).splitlines()
     loaded = JOINT_TOPIC + "/state" in topics
     if not marker.exists() and not loaded:
@@ -379,13 +419,14 @@ def reusable_part(marker):
     match = re.fullmatch(r"detached ([0-9]+)", record)
     if not match or not loaded:
         raise RuntimeError("Joint state unknown; restart required before further motion")
+    require_provider(topic_endpoints(JOINT_TOPIC + "/state")[0], ip, JOINT_TOPIC + "/state")
     part = poses().get(PART)
     if part is None or str(part["id"]) != match[1]:
         raise RuntimeError("Retained joint workpiece identity changed; restart required")
     return part["id"]
 
 
-def cycle(arm, miss, marker):
+def cycle(arm, miss, marker, ip):
     def joints_at(yaw, lift=0):
         return [yaw, -math.pi / 2, math.pi / 2 - lift, 0, math.pi / 2 + lift, 0]
 
@@ -400,9 +441,9 @@ def cycle(arm, miss, marker):
     initial = (SOURCE[0], SOURCE[1] + 0.100, SOURCE[2]) if miss else SOURCE
     print(f"Gazebo world frames: source={SOURCE}, destination={DESTINATION}, "
           f"home_joints={HOME_JOINTS}", flush=True)
-    retained = reusable_part(marker)
+    retained = reusable_part(marker, ip)
     arm.add_actions(goals)
-    part_id = spawn_part(initial)
+    part_id = spawn_part(initial, retained)
     if retained is not None and part_id != retained:
         raise RuntimeError("Workpiece changed during detached reset; restart required")
     attachment = None
@@ -422,14 +463,14 @@ def cycle(arm, miss, marker):
         nonlocal attachment
         scene = poses()
         center, direction = tip(scene["tool0"])
-        part = position(scene[PART])
+        part = position(checked_part(scene, part_id))
         top = (part[0], part[1], part[2] + PART_HALF_HEIGHT)
         print(f"Vacuum on: distal face {center}, workpiece top {top}", flush=True)
         if math.dist(center, top) > POSE_TOLERANCE or direction[2] > -0.996:
             return False
         marker.parent.mkdir(parents=True, exist_ok=True)
         marker.write_text("unknown\n")
-        attach_joint(scene["kuka_rsi_hal_module"], retained is not None)
+        attach_joint(scene["kuka_rsi_hal_module"], retained is not None, ip)
         attachment = relative_pose(poses())
         return True
 
@@ -447,7 +488,7 @@ def cycle(arm, miss, marker):
         print(f"Carry samples={len(carry_drift)}, max tool-relative drift="
               f"{max(d[0] for d in carry_drift):.6f} m, "
               f"{math.degrees(max(d[1] for d in carry_drift)):.4f} degrees", flush=True)
-        joint_command("detached", "detach")
+        joint_command("detached", "detach", ip)
         attachment = None
 
     def verify():
@@ -515,7 +556,7 @@ def main():
                 print(f"Cycle {number}/{args.cycles}, Gazebo {instance(gazebo)}", flush=True)
                 with Arm(args.grpcurl, descriptor, endpoint) as arm:
                     try:
-                        cycle(arm, args.miss, marker)
+                        cycle(arm, args.miss, marker, gazebo["status"]["podIP"])
                     except (RuntimeError, ValueError, OSError, KeyError, subprocess.SubprocessError) as exc:
                         if marker.exists() and marker.read_text().strip() == "unknown" and (
                                 "restart required" not in str(exc)):

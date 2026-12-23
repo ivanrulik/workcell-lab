@@ -23,6 +23,7 @@ Keep these records short. They are navigation and evidence, not a copy of the di
 | [0005](0005-m2-pick-and-place.md) | Simulate one vacuum pick-and-place cycle | [0005](../decisions/0005-m2-vacuum-adapter.md) |
 | [0006](0006-m2-verification.md) | Bind and verify the M2 simulation cycle | [0005](../decisions/0005-m2-vacuum-adapter.md) |
 | [0007](0007-m3-repeatable-cycles.md) | Repeat cycles with the retained Gazebo joint | [0006](../decisions/0006-m3-reattach.md) |
+| [0008](0008-m3-bind-reset-and-confirmation.md) | Bind simulation resets and joint acknowledgements | [0006](../decisions/0006-m3-reattach.md) |
 
 ## Template
 

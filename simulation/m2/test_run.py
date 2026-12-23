@@ -55,23 +55,89 @@ class VerificationTests(unittest.TestCase):
             listener.communicate.side_effect = [subprocess.TimeoutExpired("gz", 8), ("", None)]
             listener.poll.return_value = None
             command = Mock()
-            with self.subTest(state=state), patch.object(m2.subprocess, "Popen", return_value=listener),                     patch.object(m2, "run", side_effect=["No subscribers", "Subscribers ["]):
+            with (
+                self.subTest(state=state),
+                patch.object(m2.subprocess, "Popen", return_value=listener),
+                patch.object(m2.select, "select", return_value=([], [], [])),
+                patch.object(m2, "topic_endpoints", side_effect=[(set(), set()), (set(), {"local"})]),
+            ):
                 with self.assertRaisesRegex(RuntimeError, "restart required before further motion"):
-                    m2.joint_state(state, command)
+                    m2.joint_state(state, command, "10.0.0.1")
                 command.assert_called_once()
                 listener.terminate.assert_called_once()
+
+    def test_precommand_event_or_dead_listener_prevents_command(self):
+        for exited in (True, False):
+            listener = Mock()
+            listener.poll.return_value = 0 if exited else None
+            command = Mock()
+            with (
+                self.subTest(exited=exited),
+                patch.object(m2.subprocess, "Popen", return_value=listener),
+                patch.object(m2.select, "select", return_value=([listener.stdout], [], [])),
+                patch.object(m2, "topic_endpoints", side_effect=[(set(), set()), (set(), {"local"})]),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "before command"):
+                    m2.joint_state("attached", command, "10.0.0.1")
+                command.assert_not_called()
+
+    def test_mismatched_joint_endpoints_prevent_command(self):
+        local = {"tcp://10.0.0.1:42"}
+        foreign = {"tcp://10.0.0.2:42"}
+        for snapshots in ([(foreign, set())], [(local, set()), (set(), foreign)]):
+            command = Mock()
+            with patch.object(m2, "topic_endpoints", side_effect=snapshots):
+                with self.assertRaisesRegex(RuntimeError, "Unexpected Gazebo endpoints"):
+                    m2.joint_state("attached", command, "10.0.0.1", "/attach")
+            command.assert_not_called()
+
+    def test_confirmation_is_rejected_if_provider_changes(self):
+        own = {"tcp://10.0.0.1:42"}
+        foreign = {"tcp://10.0.0.2:42"}
+        listener = Mock(returncode=0)
+        listener.poll.side_effect = [None, 0]
+        listener.communicate.return_value = ('{"data":"detached"}', None)
+        command = Mock()
+        with (
+            patch.object(m2.subprocess, "Popen", return_value=listener),
+            patch.object(m2.select, "select", return_value=([], [], [])),
+            patch.object(m2, "topic_endpoints", side_effect=[
+                (own, set()), (set(), own), (own, {"local"}), (foreign, set()),
+            ]),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "restart required"):
+                m2.joint_state("detached", command, "10.0.0.1", "/detach")
+        command.assert_called_once()
+
+    def test_replaced_box_is_rejected_before_pose_write(self):
+        initial = {m2.PART: {"id": 42}, "m2_source_support": {}, "m2_destination_support": {}}
+        replacement = dict(initial, **{m2.PART: {"id": 43}})
+        with patch.object(m2, "poses", side_effect=[initial, replacement]), patch.object(m2, "service") as write:
+            with self.assertRaisesRegex(RuntimeError, "identity changed"):
+                m2.spawn_part(m2.SOURCE, 42)
+            write.assert_not_called()
+
+    def test_reset_addresses_box_only_by_id(self):
+        box = pose(m2.SOURCE)
+        box["id"] = 42
+        scene = {m2.PART: box, "m2_source_support": {}, "m2_destination_support": {}}
+        with patch.object(m2, "poses", return_value=scene), patch.object(m2, "service") as write:
+            self.assertEqual(m2.spawn_part(m2.SOURCE, 42), 42)
+        self.assertEqual(write.call_args.args[:2], ("set_pose", "Pose"))
+        self.assertTrue(write.call_args.args[2].startswith("id: 42 "))
+        self.assertNotIn("name:", write.call_args.args[2])
 
     def test_ambiguous_attach_prevents_lift_and_retreat(self):
         arm = Mock()
         tool = pose((m2.SOURCE[0], m2.SOURCE[1], m2.SOURCE[2] + 0.1205))
         tool["orientation"] = {"y": 1}
-        scene = {"tool0": tool, m2.PART: pose(m2.SOURCE), "kuka_rsi_hal_module": {"id": 4}}
+        scene = {"tool0": tool, m2.PART: dict(pose(m2.SOURCE), id=42), "kuka_rsi_hal_module": {"id": 4}}
         with tempfile.TemporaryDirectory() as scratch, patch.object(m2, "run", return_value=""), \
-                patch.object(m2, "spawn_part"), patch.object(m2, "poses", return_value=scene), \
+                patch.object(m2, "spawn_part", return_value=42), patch.object(m2, "poses", return_value=scene), \
                 patch.object(m2, "attach_joint", side_effect=RuntimeError("restart required")):
             marker = Path(scratch) / "marker"
             with self.assertRaisesRegex(RuntimeError, "restart required"):
-                m2.cycle(arm, False, marker)
+                m2.cycle(arm, False, marker, "10.0.0.1")
             self.assertTrue(marker.exists())
             self.assertEqual([call.args[0] for call in arm.move.call_args_list], [1, 2])
 
@@ -81,29 +147,30 @@ class VerificationTests(unittest.TestCase):
             marker = Path(scratch) / "marker"
             marker.touch()
             with self.assertRaisesRegex(RuntimeError, "restart"):
-                m2.cycle(arm, False, marker)
+                m2.cycle(arm, False, marker, "10.0.0.1")
         arm.add_actions.assert_not_called()
         arm.move.assert_not_called()
 
     @patch.object(m2, "run", return_value=m2.JOINT_TOPIC + "/state\n")
-    def test_reuse_requires_confirmed_detach_and_same_part(self, _run):
+    @patch.object(m2, "topic_endpoints", return_value=({"tcp://10.0.0.1:42"}, set()))
+    def test_reuse_requires_confirmed_detach_and_same_part(self, _topic, _run):
         with tempfile.TemporaryDirectory() as scratch:
             marker = Path(scratch) / "marker"
             marker.write_text("unknown\n")
             with self.assertRaisesRegex(RuntimeError, "state unknown"):
-                m2.reusable_part(marker)
+                m2.reusable_part(marker, "10.0.0.1")
             marker.write_text("detached 42\n")
             with patch.object(m2, "poses", return_value={m2.PART: {"id": 43}}):
                 with self.assertRaisesRegex(RuntimeError, "identity changed"):
-                    m2.reusable_part(marker)
+                    m2.reusable_part(marker, "10.0.0.1")
             with patch.object(m2, "poses", return_value={m2.PART: {"id": 42}}):
-                self.assertEqual(m2.reusable_part(marker), 42)
+                self.assertEqual(m2.reusable_part(marker, "10.0.0.1"), 42)
 
     @patch.object(m2, "joint_command")
     @patch.object(m2, "service")
     def test_reattach_publishes_without_reinstalling_plugin(self, service, joint_command):
-        m2.attach_joint({"id": 4}, reuse=True)
-        joint_command.assert_called_once_with("attached", "attach")
+        m2.attach_joint({"id": 4}, reuse=True, ip="10.0.0.1")
+        joint_command.assert_called_once_with("attached", "attach", "10.0.0.1")
         service.assert_not_called()
 
     @patch.object(m2, "run", return_value='{"pose":[{"name":"old"}]}\n{"pose":[{"name":"latest"}]}\n')
