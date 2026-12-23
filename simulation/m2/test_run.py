@@ -85,6 +85,27 @@ class VerificationTests(unittest.TestCase):
         arm.add_actions.assert_not_called()
         arm.move.assert_not_called()
 
+    @patch.object(m2, "run", return_value=m2.JOINT_TOPIC + "/state\n")
+    def test_reuse_requires_confirmed_detach_and_same_part(self, _run):
+        with tempfile.TemporaryDirectory() as scratch:
+            marker = Path(scratch) / "marker"
+            marker.write_text("unknown\n")
+            with self.assertRaisesRegex(RuntimeError, "state unknown"):
+                m2.reusable_part(marker)
+            marker.write_text("detached 42\n")
+            with patch.object(m2, "poses", return_value={m2.PART: {"id": 43}}):
+                with self.assertRaisesRegex(RuntimeError, "identity changed"):
+                    m2.reusable_part(marker)
+            with patch.object(m2, "poses", return_value={m2.PART: {"id": 42}}):
+                self.assertEqual(m2.reusable_part(marker), 42)
+
+    @patch.object(m2, "joint_command")
+    @patch.object(m2, "service")
+    def test_reattach_publishes_without_reinstalling_plugin(self, service, joint_command):
+        m2.attach_joint({"id": 4}, reuse=True)
+        joint_command.assert_called_once_with("attached", "attach")
+        service.assert_not_called()
+
     @patch.object(m2, "run", return_value='{"pose":[{"name":"old"}]}\n{"pose":[{"name":"latest"}]}\n')
     def test_pose_reader_uses_latest_complete_snapshot(self, _run):
         self.assertEqual(m2.poses(), {"latest": {"name": "latest"}})

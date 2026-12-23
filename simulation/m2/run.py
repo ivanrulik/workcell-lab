@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run one M2 demonstration in the Intrinsic-managed Gazebo world."""
+"""Run repeated pick-and-place cycles in the Intrinsic-managed Gazebo world."""
 
 import argparse
 from contextlib import contextmanager
@@ -83,14 +83,21 @@ def spawn_part(point):
                          f'<visual name="top">{box}</visual></link></model></sdf>',
                          (station[0], station[1], station[2] - 0.04))
     if PART in scene:
-        service("remove", "Entity", f'name: "{PART}" type: MODEL')
-        deadline = time.monotonic() + 3
-        while PART in poses():
-            if time.monotonic() >= deadline:
-                raise RuntimeError("Existing M2 workpiece did not disappear")
-    sdf = Path(__file__).with_name("workpiece.sdf").read_text()
-    create_model(sdf, (point[0], point[1], point[2] + 0.001))
-    check_near(position(poses()[PART]), point, "source reset")
+        x, y, z = point
+        # Reset only before approach, while the joint is confirmed detached.
+        service("set_pose", "Pose", f'name: "{PART}" position {{x: {x} y: {y} z: {z + 0.001}}} '
+                'orientation {w: 1}')
+    else:
+        sdf = Path(__file__).with_name("workpiece.sdf").read_text()
+        create_model(sdf, (point[0], point[1], point[2] + 0.001))
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        part = poses().get(PART)
+        if part is not None and math.dist(position(part), point) <= 0.002 and (
+                angle_between(quaternion(part), (0, 0, 0, 1)) <= math.radians(1)):
+            print(f"Source reset: part {part['id']} at {position(part)}", flush=True)
+            return part["id"]
+    raise RuntimeError("Detached workpiece did not reset at source")
 
 
 def joint_state(expected, command):
@@ -125,7 +132,10 @@ def joint_state(expected, command):
     print(f"Gazebo fixed joint: {expected}", flush=True)
 
 
-def attach_joint(parent):
+def attach_joint(parent, reuse):
+    if reuse:
+        joint_command("attached", "attach")
+        return
     # Gazebo 10.5 attaches on system load, so add it only after the grasp gate.
     xml = (f"<parent_link>tool0</parent_link><child_model>{PART}</child_model>"
            "<child_link>body</child_link>"
@@ -140,8 +150,8 @@ def attach_joint(parent):
         f'innerxml: {json.dumps(xml)}}}'))
 
 
-def detach_joint():
-    joint_state("detached", lambda: run("gz", "topic", "-t", JOINT_TOPIC + "/detach",
+def joint_command(expected, command):
+    joint_state(expected, lambda: run("gz", "topic", "-t", JOINT_TOPIC + "/" + command,
                                          "-m", "gz.msgs.Empty", "-p", "", env=GAZEBO))
 
 
@@ -222,7 +232,7 @@ def require_simulation():
         raise RuntimeError("Cannot prove ICON is connected to managed Gazebo")
     ip = gazebo["status"]["podIP"]
     for channel, name in (("topic", "/pose/info"), ("service", "/entity/system/add"),
-                          ("service", "/create"), ("service", "/remove")):
+                          ("service", "/create"), ("service", "/set_pose")):
         info = run("gz", channel, "-i", "-" + ("t" if channel == "topic" else "s"),
                    WORLD + name, env=GAZEBO)
         hosts = re.findall(r"tcp://([^: ]+):[0-9]+", info.split("Subscribers [")[0])
@@ -360,6 +370,21 @@ def attempt_marker(gazebo):
     return Path.home() / ".local/state/workcell-lab/m2" / f"{uid}-{container_id.split('://')[-1]}"
 
 
+def reusable_part(marker):
+    topics = run("gz", "topic", "-l", env=GAZEBO).splitlines()
+    loaded = JOINT_TOPIC + "/state" in topics
+    if not marker.exists() and not loaded:
+        return None
+    record = marker.read_text().strip() if marker.exists() else ""
+    match = re.fullmatch(r"detached ([0-9]+)", record)
+    if not match or not loaded:
+        raise RuntimeError("Joint state unknown; restart required before further motion")
+    part = poses().get(PART)
+    if part is None or str(part["id"]) != match[1]:
+        raise RuntimeError("Retained joint workpiece identity changed; restart required")
+    return part["id"]
+
+
 def cycle(arm, miss, marker):
     def joints_at(yaw, lift=0):
         return [yaw, -math.pi / 2, math.pi / 2 - lift, 0, math.pi / 2 + lift, 0]
@@ -375,10 +400,11 @@ def cycle(arm, miss, marker):
     initial = (SOURCE[0], SOURCE[1] + 0.100, SOURCE[2]) if miss else SOURCE
     print(f"Gazebo world frames: source={SOURCE}, destination={DESTINATION}, "
           f"home_joints={HOME_JOINTS}", flush=True)
-    if marker.exists() or JOINT_TOPIC + "/state" in run("gz", "topic", "-l", env=GAZEBO).splitlines():
-        raise RuntimeError("M2 joint system already loaded; restart the managed scene before another run")
+    retained = reusable_part(marker)
     arm.add_actions(goals)
-    spawn_part(initial)
+    part_id = spawn_part(initial)
+    if retained is not None and part_id != retained:
+        raise RuntimeError("Workpiece changed during detached reset; restart required")
     attachment = None
     carry_drift = []
 
@@ -402,9 +428,8 @@ def cycle(arm, miss, marker):
         if math.dist(center, top) > POSE_TOLERANCE or direction[2] > -0.996:
             return False
         marker.parent.mkdir(parents=True, exist_ok=True)
-        with marker.open("x"):
-            pass
-        attach_joint(scene["kuka_rsi_hal_module"])
+        marker.write_text("unknown\n")
+        attach_joint(scene["kuka_rsi_hal_module"], retained is not None)
         attachment = relative_pose(poses())
         return True
 
@@ -422,11 +447,12 @@ def cycle(arm, miss, marker):
         print(f"Carry samples={len(carry_drift)}, max tool-relative drift="
               f"{max(d[0] for d in carry_drift):.6f} m, "
               f"{math.degrees(max(d[1] for d in carry_drift)):.4f} degrees", flush=True)
-        detach_joint()
+        joint_command("detached", "detach")
         attachment = None
 
     def verify():
         final, rotation, separation = settled_placement(poses)
+        marker.write_text(f"detached {part_id}\n")
         print(f"PASS final part center {final} m, orientation {rotation}; "
               f"release verified after return home (tool separation {separation:.4f} m)", flush=True)
 
@@ -466,7 +492,10 @@ def main():
     parser.add_argument("--core", type=Path, default=Path.home() / "intrinsic-core")
     parser.add_argument("--grpcurl", default=str(Path.home() / "bin/grpcurl"))
     parser.add_argument("--miss", action="store_true", help="offset the part and expect no transfer")
+    parser.add_argument("--cycles", type=int, default=1, help="number of nominal cycles in the same scene")
     args = parser.parse_args()
+    if args.cycles < 1 or (args.miss and args.cycles != 1):
+        parser.error("--cycles must be positive and --miss requires one cycle")
     gazebo, icon = require_simulation()
     with tempfile.TemporaryDirectory() as scratch:
         descriptor = str(Path(scratch) / "icon.protoset")
@@ -478,20 +507,27 @@ def main():
             str(core / "intrinsic_apis/intrinsic/icon/proto/v1/service.proto"),
             str(core / "intrinsic_apis/intrinsic/icon/actions/point_to_point_move.proto"))
         with icon_endpoint(icon) as endpoint:
+            marker = attempt_marker(gazebo)
+            for number in range(1, args.cycles + 1):
+                if instance(ready_pod("rs-gazebo-simulator-0")) != instance(gazebo) or (
+                        instance(ready_pod("rs-icon-0")) != instance(icon)):
+                    raise RuntimeError("Gazebo or ICON restarted; refusing to continue this run")
+                print(f"Cycle {number}/{args.cycles}, Gazebo {instance(gazebo)}", flush=True)
+                with Arm(args.grpcurl, descriptor, endpoint) as arm:
+                    try:
+                        cycle(arm, args.miss, marker)
+                    except (RuntimeError, ValueError, OSError, KeyError, subprocess.SubprocessError) as exc:
+                        if marker.exists() and marker.read_text().strip() == "unknown" and (
+                                "restart required" not in str(exc)):
+                            raise RuntimeError(f"{exc}; restart required before retrying this scene") from exc
+                        raise
             if instance(ready_pod("rs-gazebo-simulator-0")) != instance(gazebo):
-                raise RuntimeError("Gazebo restarted during endpoint verification")
-            with Arm(args.grpcurl, descriptor, endpoint) as arm:
-                marker = attempt_marker(gazebo)
-                try:
-                    cycle(arm, args.miss, marker)
-                except (RuntimeError, ValueError, OSError, KeyError, subprocess.SubprocessError) as exc:
-                    if marker.exists() and "restart required" not in str(exc):
-                        raise RuntimeError(f"{exc}; restart required before retrying this scene") from exc
-                    raise
+                raise RuntimeError("Gazebo restarted before final verification")
+
 
 
 if __name__ == "__main__":
     try:
         main()
     except (RuntimeError, ValueError, OSError, KeyError, subprocess.SubprocessError) as exc:
-        raise SystemExit(f"M2 failed: {exc}") from exc
+        raise SystemExit(f"Pick-and-place failed: {exc}") from exc
