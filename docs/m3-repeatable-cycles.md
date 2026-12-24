@@ -35,7 +35,7 @@ python3 ~/project/m2/run.py --miss
 python3 ~/project/m2/run.py
 ```
 
-The first command intentionally exits nonzero after retreating home without transfer. Run the second separately after confirming the miss diagnostic. Both fixed stations and joint targets are inherited from M2. Configurable stations and automatic recovery from an interrupted or ambiguous attachment remain outside this increment.
+The first command intentionally exits nonzero after retreating home without transfer. Run the second separately after confirming the miss diagnostic. See [configurable stations and recovery](#configurable-stations-and-recovery) for alternate placements and the interruption procedure.
 
 ## Detached-start validation
 
@@ -68,3 +68,69 @@ On the preserved Ubuntu guest, all three cycles passed in a single `--cycles 3` 
 The next run on the same server exercised the 100 mm miss. It exited with status 1, skipped attachment and transfer, left the box at the offset source, and returned home. A subsequent nominal run on that server and box passed, with final center `(0.445680353, -0.304906920, 0.774499435)` m.
 
 Offline, `python3 -B -m unittest discover -s simulation/m2` passed 11 tests, including regressions for retained workpiece identity and reattach without reinstalling the plugin. Logs and the viewer-only clip stayed on the test host.
+
+## Configurable stations and recovery
+
+Run from the staged guest directory. A station file specifies the source and destination A1 angles in radians. Both centers lie on the verified downward-facing pose family at radius 0.540 m and box-center height 0.7745 m in the Gazebo `default` world. An angle `a` maps to `(0.540 cos(a), -0.540 sin(a), 0.7745)`. The box starts with zero yaw and settles at yaw `source_a1_rad - destination_a1_rad`. The approach raises the TCP by about 102 mm and draws it about 15 mm toward the base.
+
+```bash
+cd ~/project/m2
+python3 run.py --stations stations/default.json --cycles 3
+```
+
+For the alternate configuration, stop and redeploy the managed scene using the [restart procedure](m2-pick-and-place.md#restart-after-a-nominal-run-or-uncertain-attachment), then run:
+
+```bash
+cd ~/project/m2
+python3 run.py --stations stations/alternate.json --cycles 2
+python3 run.py --stations stations/alternate.json --miss
+python3 run.py --stations stations/alternate.json
+```
+
+The source accepts A1 from −0.10 to +0.10 rad and the destination +0.50 to +0.75 rad. The supports also require 0.245 m of world-Y separation. This keeps both supports clear of each other and accommodates the 100 mm miss on the source support. The runner checks joint targets against the simulated ICON application limits, verifies the TCP position within 8 mm and the downward direction at each approach and contact, and validates five settled part samples against the configured destination. This is a bounded station family, with arbitrary XYZ, arbitrary yaw, and general collision planning outside scope. The scene keeps its support layout for its lifetime. Changing a loaded layout requires redeployment.
+
+- **Failed grasp** exits after retreat and verified return home. The box must remain at the offset source. Run the same station file without `--miss` to retry.
+- **Unreachable station** means the configuration is outside the station envelope or a joint target exceeds the limits reported by ICON. For the envelope case run `python3 run.py --stations stations/unreachable.json`. The runner rejects it before contacting Gazebo or ICON. Use a valid configuration.
+- **Interrupted cycle** exits on SIGINT or SIGTERM. To exercise an interruption, send SIGINT to the guest runner immediately after it logs `Gazebo fixed joint: attached`. Invoke the same command again to exercise read-only reconciliation and refusal. The simulator identity, workpiece ID and joint topic provider must still match. The pinned joint system publishes transition events but the runner has no authoritative current-state query after losing acknowledgement. A matching pose by itself does not prove a rigid joint or a release.
+- An acknowledged detach is recorded before retreat. A later invocation may proceed if it proves this detached checkpoint still applies to the same simulator and box, sees the expected state publisher, and verifies the arm is already home and idle. A pending transition, unverified home, unexpected provider or changed entity requires the [managed stop and redeploy procedure](m2-pick-and-place.md#restart-after-a-nominal-run-or-uncertain-attachment). Verify the new pod and container IDs before running nominal again. Leave the old checkpoint in place. Reconciliation sends no motion, pose reset, attach or detach command.
+
+To reproduce the attached interruption with repeatable timing, use this supervisor from `~/project/m2` on the alternate scene:
+
+```bash
+python3 - <<'PYTHON'
+import signal
+import subprocess
+
+with subprocess.Popen(
+    ["python3", "run.py", "--stations", "stations/alternate.json"],
+    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+) as runner:
+    interrupted = False
+    for line in runner.stdout:
+        print(line, end="")
+        if not interrupted and line.strip() == "Gazebo fixed joint: attached":
+            runner.send_signal(signal.SIGINT)
+            interrupted = True
+    assert interrupted and runner.wait() == 1
+PYTHON
+python3 run.py --stations stations/alternate.json
+```
+
+The last command is the expected refusal. Follow the managed restart procedure and run it again to test recovery on a fresh server.
+
+The guest runner uses an exclusive lock per simulator instance. The procedure still requires exclusive control of the simulator and workpiece from other tools.
+
+### Station and recovery verification
+
+On the preserved Ubuntu 26.04.1 guest with Core `20261022.0` and the patched Gazebo Sim `10.5.0` image above, the runner verified the local Gazebo stub and ICON binding before each motion test. The 22 offline tests passed on host and guest.
+
+| Run | Gazebo pod UID / container ID prefix | Result and final box center in world metres |
+| --- | --- | --- |
+| Default, three cycles | `3dabb902-890e-497c-b0d0-044523480d85` / `02c3f1a6acf78` | All passed on box 55, ending at `(0.445683358, -0.304908057, 0.774499938)`. |
+| Alternate, two cycles | `30cab7f1-96e3-4dc3-ac39-baa0a5467dd5` / `1c0eff8dae58` | Both passed on box 55, ending at `(0.413015394, -0.347877915, 0.774499189)`. |
+| Alternate, 100 mm miss, then nominal | same alternate server and box | Miss skipped attachment and transfer and returned home. Retry placed the box at `(0.413014000, -0.347877278, 0.774499435)`. |
+| Unreachable configuration | rejected before simulator access | Exit 1 with the station envelope diagnostic. |
+| Alternate, interruption just after attach confirmation | same alternate server and box | SIGINT stopped before lift. Immediate retry verified the simulator and box and refused to move or reset. Before and after the refusal, tool and box center differences were about 0.46 µm and 5.92 µm. |
+| Alternate, nominal after restart | `dbeab5a1-4c2d-4215-bed0-bf80613a4623` / `c8508f3fe6f6` | Verified new pod and container IDs, then passed at `(0.413015394, -0.347877915, 0.774499189)`. |
+
+All seven completed cycles verified lift, release, settled placement and return home. Maximum sampled carry drift was 30 µm and 0.0155°. The final alternate scene remained running with the arm home and the box released. The live interruption exercised SIGINT with a pending attachment. SIGTERM and interruption after acknowledged detach were outside the live rerun.

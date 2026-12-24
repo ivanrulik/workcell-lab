@@ -26,7 +26,7 @@ The roadmap uses M for milestone. Each milestone ends with a visible result and 
 
 - Support configurable source/destination positions and multiple cycles.
 - Report failed grasp, unreachable pose, and interrupted execution with useful diagnostics.
-- **Done when:** normal and intentionally failed scenarios produce distinct, understandable results.
+- **Done when:** normal and intentionally failed scenarios produce distinct, understandable results. See the [M3 station and recovery runbook](m3-repeatable-cycles.md#configurable-stations-and-recovery).
 
 ## M4 — Palletizing
 

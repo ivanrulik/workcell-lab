@@ -3,11 +3,13 @@
 
 import argparse
 from contextlib import contextmanager
+import fcntl
 import json
 import math
 import os
 import re
 import select
+import signal
 from pathlib import Path
 import subprocess
 import tempfile
@@ -27,6 +29,40 @@ POSE_TOLERANCE = 0.008
 JOINT_TOLERANCE = 0.003
 TOOL_OFFSET = 0.1005
 HOME_JOINTS = [0, -math.pi / 2, math.pi / 2, 0, 0, 0]
+
+
+class UnreachableStation(RuntimeError):
+    """The requested station is outside the validated motion family."""
+
+
+class FailedGrasp(RuntimeError):
+    """The gripper missed and the arm returned home."""
+
+
+class RestartRequired(RuntimeError):
+    """Observed state does not permit automatic recovery."""
+
+
+def station_point(yaw, radius=SOURCE[0], height=SOURCE[2]):
+    return radius * math.cos(yaw), -radius * math.sin(yaw), height
+
+
+def station_angles(path):
+    if path is None:
+        return 0.0, SWEEP
+    values = json.loads(path.read_text())
+    if not isinstance(values, dict) or set(values) != {"source_a1_rad", "destination_a1_rad"}:
+        raise ValueError("Station configuration requires source_a1_rad and destination_a1_rad")
+    source, destination = values["source_a1_rad"], values["destination_a1_rad"]
+    if not all(type(value) in (int, float) and math.isfinite(value)
+               for value in (source, destination)):
+        raise ValueError("Station angles must be finite numbers")
+    if not (-0.10 <= source <= 0.10 and 0.50 <= destination <= 0.75
+            and station_point(source)[1] - station_point(destination)[1] >= 0.245):
+        raise UnreachableStation(
+            "A1 source must be in [-0.10, 0.10] rad, destination in [0.50, 0.75] rad, "
+            "and the stations must be separated by at least 0.245 m along world Y")
+    return source, destination
 
 
 def run(*args, env=None):
@@ -79,20 +115,25 @@ def checked_part(scene, expected_id):
     return part
 
 
-def spawn_part(point, retained):
+def spawn_part(point, retained, source=SOURCE, destination=DESTINATION):
     scene = poses()
     existing = scene.get(PART)
     if retained is not None:
         checked_part(scene, retained)
     expected_id = existing["id"] if existing is not None else None
-    for name, station, width in (("source", SOURCE, 0.32), ("destination", DESTINATION, 0.14)):
-        model = f"m2_{name}_support"
+    stations = [(f"m2_{name}_support", (xyz[0], xyz[1], xyz[2] - 0.04), width)
+                for name, xyz, width in (("source", source, 0.32),
+                                         ("destination", destination, 0.14))]
+    for model, center, _ in stations:
+        if model in scene and (math.dist(position(scene[model]), center) > 0.002 or
+                               angle_between(quaternion(scene[model]), (0, 0, 0, 1)) > 0.01):
+            raise RestartRequired("Station layout differs from the loaded supports; restart required")
+    for model, center, width in stations:
         if model not in scene:
             box = f"<geometry><box><size>0.14 {width} 0.04</size></box></geometry>"
             create_model(f'<sdf version="1.9"><model name="{model}"><static>true</static>'
                          f'<link name="support"><collision name="top">{box}</collision>'
-                         f'<visual name="top">{box}</visual></link></model></sdf>',
-                         (station[0], station[1], station[2] - 0.04))
+                         f'<visual name="top">{box}</visual></link></model></sdf>', center)
     if expected_id is not None:
         checked_part(poses(), expected_id)
         x, y, z = point
@@ -386,7 +427,7 @@ class Arm:
         for identifier, goal in enumerate(goals.values(), 1):
             if len(goal) != 6 or not all(lo <= value <= hi for lo, value, hi in zip(
                     limits["minPosition"]["values"], goal, limits["maxPosition"]["values"])):
-                raise RuntimeError(f"Joint target outside simulated arm limits: {goal}")
+                raise UnreachableStation(f"Joint target outside simulated arm limits: {goal}")
             actions.append({
                 "actionInstanceId": str(identifier), "partName": "arm",
                 "actionTypeName": "intrinsic.point_to_point_move", "fixedParameters": {
@@ -433,34 +474,61 @@ def reusable_part(marker, ip):
     if not marker.exists() and not loaded:
         return None
     record = marker.read_text().strip() if marker.exists() else ""
-    match = re.fullmatch(r"detached ([0-9]+)", record)
-    if not match or not loaded:
-        raise RuntimeError("Joint state unknown; restart required before further motion")
-    require_provider(topic_endpoints(JOINT_TOPIC + "/state")[0], ip, JOINT_TOPIC + "/state")
-    part = poses().get(PART)
-    if part is None or str(part["id"]) != match[1]:
-        raise RuntimeError("Retained joint workpiece identity changed; restart required")
-    return part["id"]
+    match = re.fullmatch(r"(detached|pending) ([0-9]+)", record)
+    if not match:
+        raise RestartRequired("Joint state unknown; restart required before further motion")
+    state, part_id = match[1], int(match[2])
+    checked_part(poses(), part_id)
+    topic = JOINT_TOPIC + "/state"
+    if loaded:
+        try:
+            require_provider(topic_endpoints(topic)[0], ip, topic)
+        except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+            raise RestartRequired(f"Cannot verify retained joint provider ({exc}); restart required") from exc
+    if state != "detached" or not loaded:
+        raise RestartRequired(
+            f"Interrupted cycle for verified workpiece {part_id}: joint state unknown; "
+            "restart required before further motion")
+    return part_id
 
 
-def cycle(arm, miss, marker, ip):
+def record_state(marker, state, part_id):
+    pending = marker.with_suffix(".tmp")
+    with pending.open("w") as output:
+        output.write(f"{state} {part_id}\n")
+        output.flush()
+        os.fsync(output.fileno())
+    pending.replace(marker)
+    fd = os.open(marker.parent, os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def cycle(arm, miss, marker, ip, source_yaw=0.0, destination_yaw=SWEEP):
+    source, destination = station_point(source_yaw), station_point(destination_yaw)
     def joints_at(yaw, lift=0):
         return [yaw, -math.pi / 2, math.pi / 2 - lift, 0, math.pi / 2 + lift, 0]
 
     goals = {
-        "source_approach": joints_at(0, 0.20),
-        "source": joints_at(0),
-        "destination_approach": joints_at(SWEEP, 0.20),
-        "destination": joints_at(SWEEP),
+        "source_approach": joints_at(source_yaw, 0.20),
+        "source": joints_at(source_yaw),
+        "destination_approach": joints_at(destination_yaw, 0.20),
+        "destination": joints_at(destination_yaw),
         "home": HOME_JOINTS,
     }
     identifiers = {name: index for index, name in enumerate(goals, 1)}
-    initial = (SOURCE[0], SOURCE[1] + 0.100, SOURCE[2]) if miss else SOURCE
-    print(f"Gazebo world frames: source={SOURCE}, destination={DESTINATION}, "
+    initial = (source[0], source[1] + 0.100, source[2]) if miss else source
+    print(f"Gazebo world frames: source={source}, destination={destination}, "
           f"home_joints={HOME_JOINTS}", flush=True)
     retained = reusable_part(marker, ip)
+    measured = arm.joints(arm.rpc("GetStatus"))
+    if max(abs(a - b) for a, b in zip(measured, HOME_JOINTS, strict=True)) >= JOINT_TOLERANCE:
+        raise RestartRequired("Interrupted cycle or unexpected arm pose: home not verified; "
+                              "restart required before further motion")
     arm.add_actions(goals)
-    part_id = spawn_part(initial, retained)
+    part_id = spawn_part(initial, retained, source, destination)
     if retained is not None and part_id != retained:
         raise RuntimeError("Workpiece changed during detached reset; restart required")
     attachment = None
@@ -475,6 +543,14 @@ def cycle(arm, miss, marker, ip):
     def move(name):
         print(name, flush=True)
         arm.move(identifiers[name], goals[name], observe)
+        if name != "home":
+            yaw = source_yaw if name.startswith("source") else destination_yaw
+            expected = (station_point(yaw, 0.524766, 0.896277) if name.endswith("approach")
+                        else station_point(yaw, height=source[2] + PART_HALF_HEIGHT))
+            center, direction = tip(poses()["tool0"])
+            check_near(center, expected, f"{name} tool frame in Gazebo world")
+            if direction[2] > -0.996:
+                raise RuntimeError(f"{name} tool orientation is outside tolerance")
 
     def grasp():
         nonlocal attachment
@@ -486,7 +562,7 @@ def cycle(arm, miss, marker, ip):
         if math.dist(center, top) > POSE_TOLERANCE or direction[2] > -0.996:
             return False
         marker.parent.mkdir(parents=True, exist_ok=True)
-        marker.write_text("unknown\n")
+        record_state(marker, "pending", part_id)
         attach_joint(scene["kuka_rsi_hal_module"], retained is not None, ip)
         attachment = relative_pose(poses())
         return True
@@ -494,23 +570,24 @@ def cycle(arm, miss, marker, ip):
     def lift():
         move("source_approach")
         scene = poses()
-        height = position(scene[PART])[2] - initial[2]
+        height = position(checked_part(scene, part_id))[2] - initial[2]
         print(f"Source approach tool frame: {tip(scene['tool0'])[0]}; part lift: {height:.4f} m", flush=True)
         if height < 0.075:
             raise RuntimeError("Grasp confirmation failed: workpiece did not lift")
 
     def release():
         nonlocal attachment
-        check_near(position(poses()[PART]), DESTINATION, "placement before release")
+        check_near(position(checked_part(poses(), part_id)), destination, "placement before release")
         print(f"Carry samples={len(carry_drift)}, max tool-relative drift="
               f"{max(d[0] for d in carry_drift):.6f} m, "
               f"{math.degrees(max(d[1] for d in carry_drift)):.4f} degrees", flush=True)
         joint_command("detached", "detach", ip)
+        record_state(marker, "detached", part_id)
         attachment = None
 
     def verify():
-        final, rotation, separation = settled_placement(poses)
-        marker.write_text(f"detached {part_id}\n")
+        final, rotation, separation = settled_placement(poses, destination,
+                                                        destination_yaw - source_yaw, part_id)
         print(f"PASS final part center {final} m, orientation {rotation}; "
               f"release verified after return home (tool separation {separation:.4f} m)", flush=True)
 
@@ -519,21 +596,22 @@ def cycle(arm, miss, marker, ip):
                     release, lambda: move("destination_approach"), lambda: move("home"), verify):
         move("source_approach")
         move("home")
-        check_near(position(poses()[PART]), initial, "failed grasp must leave part in place")
-        raise RuntimeError("Grasp unconfirmed; transfer skipped, arm returned home")
+        check_near(position(checked_part(poses(), part_id)), initial, "failed grasp must leave part in place")
+        raise FailedGrasp("Grasp unconfirmed; transfer skipped, arm returned home")
 
 
-def settled_placement(sample):
-    expected_rotation = (0, 0, math.sin(-SWEEP / 2), math.cos(SWEEP / 2))
+def settled_placement(sample, destination=DESTINATION, sweep=SWEEP, part_id=None):
+    expected_rotation = (0, 0, math.sin(-sweep / 2), math.cos(sweep / 2))
     baseline = None
     for index in range(5):
         if index:
             time.sleep(0.125)
         scene = sample()
-        final = position(scene[PART])
-        rotation = quaternion(scene[PART])
+        part = scene[PART] if part_id is None else checked_part(scene, part_id)
+        final = position(part)
+        rotation = quaternion(part)
         separation = math.dist(tip(scene["tool0"])[0], final)
-        check_near(final, DESTINATION, "settled position in Gazebo world")
+        check_near(final, destination, "settled position in Gazebo world")
         if angle_between(rotation, expected_rotation) > math.radians(3):
             raise RuntimeError(f"Settled orientation differs from destination yaw: {rotation}")
         if separation < 0.075:
@@ -551,9 +629,11 @@ def main():
     parser.add_argument("--grpcurl", default=str(Path.home() / "bin/grpcurl"))
     parser.add_argument("--miss", action="store_true", help="offset the part and expect no transfer")
     parser.add_argument("--cycles", type=int, default=1, help="number of nominal cycles in the same scene")
+    parser.add_argument("--stations", type=Path, help="station angle configuration JSON")
     args = parser.parse_args()
     if args.cycles < 1 or (args.miss and args.cycles != 1):
         parser.error("--cycles must be positive and --miss requires one cycle")
+    angles = station_angles(args.stations)
     gazebo, icon = require_simulation()
     with tempfile.TemporaryDirectory() as scratch:
         descriptor = str(Path(scratch) / "icon.protoset")
@@ -564,8 +644,13 @@ def main():
             "--include_imports", "--descriptor_set_out=" + descriptor,
             str(core / "intrinsic_apis/intrinsic/icon/proto/v1/service.proto"),
             str(core / "intrinsic_apis/intrinsic/icon/actions/point_to_point_move.proto"))
-        with icon_endpoint(icon) as endpoint:
-            marker = attempt_marker(gazebo)
+        marker = attempt_marker(gazebo)
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        with marker.with_suffix(".lock").open("a") as lock, icon_endpoint(icon) as endpoint:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise RuntimeError("Another cycle runner controls this scene") from exc
             for number in range(1, args.cycles + 1):
                 if instance(ready_pod("rs-gazebo-simulator-0")) != instance(gazebo) or (
                         instance(ready_pod("rs-icon-0")) != instance(icon)):
@@ -573,9 +658,9 @@ def main():
                 print(f"Cycle {number}/{args.cycles}, Gazebo {instance(gazebo)}", flush=True)
                 with Arm(args.grpcurl, descriptor, endpoint) as arm:
                     try:
-                        cycle(arm, args.miss, marker, gazebo["status"]["podIP"])
+                        cycle(arm, args.miss, marker, gazebo["status"]["podIP"], *angles)
                     except (RuntimeError, ValueError, OSError, KeyError, subprocess.SubprocessError) as exc:
-                        if marker.exists() and marker.read_text().strip() == "unknown" and (
+                        if marker.exists() and marker.read_text().startswith("pending ") and (
                                 "restart required" not in str(exc)):
                             raise RuntimeError(f"{exc}; restart required before retrying this scene") from exc
                         raise
@@ -584,8 +669,21 @@ def main():
 
 
 
+def interrupt(_signal, _frame):
+    raise KeyboardInterrupt
+
+
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, interrupt)
     try:
         main()
+    except KeyboardInterrupt:
+        raise SystemExit("Interrupted cycle: stopped; rerun only through simulator state and home checks")
+    except UnreachableStation as exc:
+        raise SystemExit(f"Unreachable station: {exc}") from exc
+    except FailedGrasp as exc:
+        raise SystemExit(f"Failed grasp: {exc}") from exc
+    except RestartRequired as exc:
+        raise SystemExit(f"Recovery blocked: {exc}") from exc
     except (RuntimeError, ValueError, OSError, KeyError, subprocess.SubprocessError) as exc:
         raise SystemExit(f"Pick-and-place failed: {exc}") from exc
