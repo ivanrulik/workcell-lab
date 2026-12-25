@@ -8,9 +8,9 @@ M3 needs relocatable stations and distinct recovery outcomes on the pinned simul
 
 ## Decision
 
-Expose the A1 angle for each station within the verified downward-facing contact and approach pose family. Check support clearance, ICON joint limits and measured TCP poses in the Gazebo world. Keep supports fixed for each managed scene and permit repeat cycles within that scene.
+Expose the A1 angle for each station within the verified downward-facing contact and approach pose family. Check support center separation as an input bound, ICON joint limits and measured TCP poses in the Gazebo world. Keep supports fixed for each managed scene and permit repeat cycles within that scene.
 
-Record pending attachment before installing or commanding the joint and confirmed detach before retreat. Reconcile against simulator identity, box identity, provider and measured home state before resuming. Require a managed restart if the runner lacks proof of detachment or the arm is off home. The stock transition topics are an event stream and cannot answer a fresh current-state query.
+Record pending attachment before installing or commanding the joint and confirmed detach before retreat. Reconcile against simulator identity, box identity, provider and three fresh samples of measured stationary home state before resuming. Require a managed restart if the runner lacks proof of detachment or the arm is off home. The stock transition topics are an event stream and cannot answer a fresh current-state query.
 
 ## Consequences
 

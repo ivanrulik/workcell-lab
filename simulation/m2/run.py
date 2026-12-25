@@ -27,6 +27,7 @@ DESTINATION = (SOURCE[0] * math.cos(SWEEP), -SOURCE[0] * math.sin(SWEEP), SOURCE
 PART_HALF_HEIGHT = 0.020
 POSE_TOLERANCE = 0.008
 JOINT_TOLERANCE = 0.003
+HOME_VELOCITY_TOLERANCE = 0.001
 TOOL_OFFSET = 0.1005
 HOME_JOINTS = [0, -math.pi / 2, math.pi / 2, 0, 0, 0]
 
@@ -506,6 +507,45 @@ def record_state(marker, state, part_id):
         os.close(fd)
 
 
+def require_stationary_home(arm):
+    previous_stamp = 0
+    previous_positions = None
+    max_error = max_speed = 0.0
+    for index in range(3):
+        if index:
+            time.sleep(0.08)
+        try:
+            status = arm.rpc("GetStatus")
+            part = status["partStatus"]["arm"]
+            stamp = int(part["timestampNs"])
+            positions = Arm.joints(status)
+            velocities = [entry["velocitySensed"] for entry in part["jointStates"]]
+            if (stamp <= previous_stamp or len(velocities) != 6
+                    or not all(type(v) in (int, float) and math.isfinite(v) for v in velocities)
+                    or part["operationalStatus"]["state"] != "ENABLED"):
+                raise ValueError("expected new enabled-arm status with six finite sensed velocities")
+        except (KeyError, TypeError, ValueError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
+            raise RestartRequired(f"Stationary home not verified ({exc}); no motion or reset; "
+                                  "restart required if fresh telemetry cannot be established") from exc
+        error = max(abs(a - b) for a, b in zip(positions, HOME_JOINTS, strict=True))
+        speed = max(abs(value) for value in velocities)
+        if error >= JOINT_TOLERANCE:
+            raise RestartRequired("Stationary home not verified: arm is outside home tolerance; "
+                                  "restart required before further motion")
+        # The simulated HAL can report zero velocity while positions change.
+        if previous_positions is not None:
+            elapsed = (stamp - previous_stamp) / 1e9
+            speed = max(speed, max(abs(a - b) / elapsed
+                                   for a, b in zip(positions, previous_positions, strict=True)))
+        previous_stamp, previous_positions = stamp, positions
+        if speed >= HOME_VELOCITY_TOLERANCE:
+            raise RestartRequired(f"Stationary home not verified: arm is moving ({speed:.6f} rad/s); "
+                                  "no motion or reset; retry only after it settles at home")
+        max_error, max_speed = max(max_error, error), max(max_speed, speed)
+    print(f"Stationary home verified: 3 fresh samples, max error={max_error:.6f} rad, "
+          f"max speed={max_speed:.6f} rad/s", flush=True)
+
+
 def cycle(arm, miss, marker, ip, source_yaw=0.0, destination_yaw=SWEEP):
     source, destination = station_point(source_yaw), station_point(destination_yaw)
     def joints_at(yaw, lift=0):
@@ -523,10 +563,7 @@ def cycle(arm, miss, marker, ip, source_yaw=0.0, destination_yaw=SWEEP):
     print(f"Gazebo world frames: source={source}, destination={destination}, "
           f"home_joints={HOME_JOINTS}", flush=True)
     retained = reusable_part(marker, ip)
-    measured = arm.joints(arm.rpc("GetStatus"))
-    if max(abs(a - b) for a, b in zip(measured, HOME_JOINTS, strict=True)) >= JOINT_TOLERANCE:
-        raise RestartRequired("Interrupted cycle or unexpected arm pose: home not verified; "
-                              "restart required before further motion")
+    require_stationary_home(arm)
     arm.add_actions(goals)
     part_id = spawn_part(initial, retained, source, destination)
     if retained is not None and part_id != retained:
