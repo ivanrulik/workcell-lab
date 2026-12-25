@@ -27,6 +27,8 @@ Keep these records short. They are navigation and evidence, not a copy of the di
 | [0009](0009-m3-detached-start.md) | Arm confirmation before the first Gazebo attach | [0006](../decisions/0006-m3-reattach.md) |
 | [0010](0010-m3-stations-and-recovery.md) | Validate station layouts and reconcile interruptions | [0007](../decisions/0007-m3-stations-and-recovery.md) |
 | [0011](0011-m3-stationary-home.md) | Prove stationary home before a detached reset | [0007](../decisions/0007-m3-stations-and-recovery.md) |
+| [0012](0012-m4-palletizing.md) | Fill a simulated tray with unique workpieces | [0008](../decisions/0008-m4-palletizing.md) |
+| [0013](0013-m4-occupancy-verification.md) | Verify occupied-slot wiring and committed poses | [0008](../decisions/0008-m4-palletizing.md) |
 
 ## Template
 

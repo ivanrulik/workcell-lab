@@ -14,6 +14,8 @@ Status values: **Accepted**, **Proposed**, **Superseded**. Keep a superseded rec
 | [0004](0004-m1-core-and-proxy.md) | Intrinsic Core release and M1 tool geometry | Accepted |
 | [0005](0005-m2-vacuum-adapter.md) | M2 Gazebo vacuum adapter | Accepted |
 | [0006](0006-m3-reattach.md) | Reattach the retained Gazebo joint | Accepted |
+| [0007](0007-m3-stations-and-recovery.md) | Configurable stations and interruption recovery | Accepted |
+| [0008](0008-m4-palletizing.md) | Generate tray slots and retain verified occupancy | Accepted |
 
 ## Template
 
