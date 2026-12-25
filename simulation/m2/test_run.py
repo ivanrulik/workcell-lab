@@ -17,6 +17,15 @@ def pose(xyz, yaw=0):
     }
 
 
+def home_status(stamp, velocity=0.0, first_position=0.0):
+    return {"partStatus": {"arm": {
+        "timestampNs": str(stamp),
+        "operationalStatus": {"state": "ENABLED"},
+        "jointStates": [{"positionSensed": position, "velocitySensed": velocity if i == 0 else 0.0}
+                        for i, position in enumerate([first_position, *m2.HOME_JOINTS[1:]])],
+    }}}
+
+
 class VerificationTests(unittest.TestCase):
     @patch.object(m2.time, "sleep")
     def test_last_sample_rejects_rotation_without_translation(self, _sleep):
@@ -116,7 +125,8 @@ class VerificationTests(unittest.TestCase):
         command.assert_called_once()
 
     def test_replaced_box_is_rejected_before_pose_write(self):
-        initial = {m2.PART: {"id": 42}, "m2_source_support": {}, "m2_destination_support": {}}
+        initial = {m2.PART: {"id": 42}, "m2_source_support": pose((*m2.SOURCE[:2], m2.SOURCE[2] - 0.04)),
+                 "m2_destination_support": pose((*m2.DESTINATION[:2], m2.DESTINATION[2] - 0.04))}
         replacement = dict(initial, **{m2.PART: {"id": 43}})
         with patch.object(m2, "poses", side_effect=[initial, replacement]), patch.object(m2, "service") as write:
             with self.assertRaisesRegex(RuntimeError, "identity changed"):
@@ -126,7 +136,8 @@ class VerificationTests(unittest.TestCase):
     def test_reset_addresses_box_only_by_id(self):
         box = pose(m2.SOURCE)
         box["id"] = 42
-        scene = {m2.PART: box, "m2_source_support": {}, "m2_destination_support": {}}
+        scene = {m2.PART: box, "m2_source_support": pose((*m2.SOURCE[:2], m2.SOURCE[2] - 0.04)),
+                 "m2_destination_support": pose((*m2.DESTINATION[:2], m2.DESTINATION[2] - 0.04))}
         with patch.object(m2, "poses", return_value=scene), patch.object(m2, "service") as write:
             self.assertEqual(m2.spawn_part(m2.SOURCE, 42), 42)
         self.assertEqual(write.call_args.args[:2], ("set_pose", "Pose"))
@@ -135,11 +146,17 @@ class VerificationTests(unittest.TestCase):
 
     def test_ambiguous_attach_prevents_lift_and_retreat(self):
         arm = Mock()
+        arm.rpc.side_effect = [home_status(stamp) for stamp in (1, 2, 3)]
         tool = pose((m2.SOURCE[0], m2.SOURCE[1], m2.SOURCE[2] + 0.1205))
         tool["orientation"] = {"y": 1}
         scene = {"tool0": tool, m2.PART: dict(pose(m2.SOURCE), id=42), "kuka_rsi_hal_module": {"id": 4}}
         with tempfile.TemporaryDirectory() as scratch, patch.object(m2, "run", return_value=""), \
                 patch.object(m2, "spawn_part", return_value=42), patch.object(m2, "poses", return_value=scene), \
+                patch.object(m2, "tip", side_effect=[
+                    ((0.524766, 0, 0.896277), (0, 0, -1)),
+                    ((0.54, 0, 0.7945), (0, 0, -1)),
+                    ((0.54, 0, 0.7945), (0, 0, -1)),
+                ]), \
                 patch.object(m2, "attach_joint", side_effect=RuntimeError("restart required")):
             marker = Path(scratch) / "marker"
             with self.assertRaisesRegex(RuntimeError, "restart required"):
@@ -171,6 +188,86 @@ class VerificationTests(unittest.TestCase):
                     m2.reusable_part(marker, "10.0.0.1")
             with patch.object(m2, "poses", return_value={m2.PART: {"id": 42}}):
                 self.assertEqual(m2.reusable_part(marker, "10.0.0.1"), 42)
+
+    def test_station_config_rejects_outside_envelope(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            config = Path(scratch) / "stations.json"
+            config.write_text('{"source_a1_rad": -0.08, "destination_a1_rad": 0.70}')
+            self.assertEqual(m2.station_angles(config), (-0.08, 0.70))
+            config.write_text('{"source_a1_rad": 0.10, "destination_a1_rad": 0.50}')
+            with self.assertRaises(m2.UnreachableStation):
+                m2.station_angles(config)
+            config.write_text('{"source_a1_rad": NaN, "destination_a1_rad": 0.70}')
+            with self.assertRaisesRegex(ValueError, "finite"):
+                m2.station_angles(config)
+
+    def test_station_layout_mismatch_cannot_reset_the_box(self):
+        box = dict(pose(m2.SOURCE), id=42)
+        wrong_support = pose((0.25, 0.0, 0.5))
+        with patch.object(m2, "poses", return_value={m2.PART: box, "m2_source_support": wrong_support}), \
+                patch.object(m2, "service") as service:
+            with self.assertRaisesRegex(m2.RestartRequired, "Station layout"):
+                m2.spawn_part(m2.SOURCE, 42)
+        service.assert_not_called()
+
+    def test_pending_joint_reconciles_provider_and_id_but_refuses_motion(self):
+        own = {"tcp://10.0.0.1:42"}
+        arm = Mock()
+        with tempfile.TemporaryDirectory() as scratch:
+            marker = Path(scratch) / "marker"
+            m2.record_state(marker, "pending", 42)
+            with patch.object(m2, "run", return_value=m2.JOINT_TOPIC + "/state\n"), \
+                    patch.object(m2, "topic_endpoints", return_value=(own, set())) as endpoints, \
+                    patch.object(m2, "poses", return_value={m2.PART: {"id": 42}}), \
+                    patch.object(m2, "spawn_part") as reset:
+                with self.assertRaisesRegex(m2.RestartRequired, "joint state unknown"):
+                    m2.cycle(arm, False, marker, "10.0.0.1")
+            endpoints.assert_called_once()
+            reset.assert_not_called()
+            arm.move.assert_not_called()
+
+    def test_detached_cycle_requires_verified_home_before_reset(self):
+        arm = Mock()
+        arm.rpc.return_value = home_status(1, first_position=0.5)
+        with patch.object(m2, "reusable_part", return_value=42), patch.object(m2, "spawn_part") as reset:
+            with self.assertRaisesRegex(m2.RestartRequired, "home not verified"):
+                m2.cycle(arm, False, Path("unused"), "10.0.0.1")
+        reset.assert_not_called()
+        arm.move.assert_not_called()
+
+    @patch.object(m2.time, "sleep")
+    def test_moving_home_blocks_registration_and_reset_then_stationary_retry_passes(self, _sleep):
+        arm = Mock()
+        arm.joints.side_effect = m2.Arm.joints
+        arm.rpc.side_effect = [home_status(1, 0.02), *(home_status(i) for i in (2, 3, 4))]
+        with patch.object(m2, "reusable_part", return_value=42), \
+                patch.object(m2, "spawn_part", return_value=42) as reset, \
+                patch.object(m2, "sequence", return_value=True):
+            with self.assertRaisesRegex(m2.RestartRequired, "arm is moving"):
+                m2.cycle(arm, False, Path("unused"), "10.0.0.1")
+            arm.add_actions.assert_not_called()
+            reset.assert_not_called()
+            m2.cycle(arm, False, Path("unused"), "10.0.0.1")
+        arm.add_actions.assert_called_once()
+        reset.assert_called_once()
+        arm.move.assert_not_called()
+
+    @patch.object(m2.time, "sleep")
+    def test_home_rejects_stale_or_incomplete_velocity_telemetry(self, _sleep):
+        incomplete = home_status(2)
+        del incomplete["partStatus"]["arm"]["jointStates"][5]["velocitySensed"]
+        for bad in (home_status(1), home_status(2, float("nan")), incomplete):
+            arm = Mock()
+            arm.rpc.side_effect = [home_status(1), bad]
+            with self.subTest(bad=bad), self.assertRaisesRegex(m2.RestartRequired, "home not verified"):
+                m2.require_stationary_home(arm)
+
+    @patch.object(m2.time, "sleep")
+    def test_home_rejects_position_motion_when_velocity_is_reported_as_zero(self, _sleep):
+        arm = Mock()
+        arm.rpc.side_effect = [home_status(1), home_status(80_000_001, first_position=0.0002)]
+        with self.assertRaisesRegex(m2.RestartRequired, "arm is moving"):
+            m2.require_stationary_home(arm)
 
     def test_first_grasp_installs_detached_before_explicit_attach(self):
         provider = {"tcp://10.0.0.1:42"}

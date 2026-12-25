@@ -25,6 +25,8 @@ Keep these records short. They are navigation and evidence, not a copy of the di
 | [0007](0007-m3-repeatable-cycles.md) | Repeat cycles with the retained Gazebo joint | [0006](../decisions/0006-m3-reattach.md) |
 | [0008](0008-m3-bind-reset-and-confirmation.md) | Bind simulation resets and joint acknowledgements | [0006](../decisions/0006-m3-reattach.md) |
 | [0009](0009-m3-detached-start.md) | Arm confirmation before the first Gazebo attach | [0006](../decisions/0006-m3-reattach.md) |
+| [0010](0010-m3-stations-and-recovery.md) | Validate station layouts and reconcile interruptions | [0007](../decisions/0007-m3-stations-and-recovery.md) |
+| [0011](0011-m3-stationary-home.md) | Prove stationary home before a detached reset | [0007](../decisions/0007-m3-stations-and-recovery.md) |
 
 ## Template
 
