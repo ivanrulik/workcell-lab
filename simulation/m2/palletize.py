@@ -17,6 +17,9 @@ PREFIX = "m4_part_"
 TOPIC = "/workcell_lab/m4/"
 SOURCE_SUPPORT = "m4_source_support"
 TRAY = "m4_tray"
+CHECKPOINT_VERSION = 2
+SETTLED_POSITION_TOLERANCE = 0.001
+SETTLED_ANGLE_TOLERANCE = math.radians(0.5)
 
 
 def downward_joints(x, y, z):
@@ -82,8 +85,10 @@ def slots_from_config(config):
     origin, pitch = config["origin_xy_m"], config["pitch_xy_m"]
     for pair in (origin, pitch):
         if not isinstance(pair, list) or len(pair) != 2 or not all(
-                type(v) in (int, float) and math.isfinite(v) for v in pair):
-            raise ValueError("Tray origin and pitch require two finite numbers each")
+                type(v) in (int, float) for v in pair):
+            raise ValueError("Tray origin and pitch require two numbers each")
+    if not (0.32 <= origin[0] <= 0.55 and -0.50 <= origin[1] <= -0.28):
+        raise ValueError("Tray origin is outside the configured cell bounds")
     if any(not 0.125 <= value <= 0.17 for value in pitch):
         raise ValueError("Tray pitch must be between 0.125 and 0.17 m")
     slots = {}
@@ -134,6 +139,8 @@ class TrayState:
         self.verify()
 
     def load(self, saved):
+        if saved.get("version") != CHECKPOINT_VERSION:
+            raise cell.RestartRequired("Tray checkpoint has no supported committed pose baseline; redeploy the cell")
         if (saved["layout"] != self.layout or saved["icon"] != self.icon or saved["pending"] is not None):
             raise cell.RestartRequired("Tray layout, ICON instance or pending cycle requires redeployment")
         self.placed, self.missed, self.support_ids = saved["placed"], saved["missed"], saved["supports"]
@@ -144,7 +151,14 @@ class TrayState:
             key, _ = self.missed
             if key not in self.slots or key in self.placed:
                 raise cell.RestartRequired("Invalid missed workpiece checkpoint")
-        ids = [*self.placed.values(), *self.support_ids.values()]
+        for placement in self.placed.values():
+            position, rotation = placement["position"], placement["rotation"]
+            if (len(position) != 3 or len(rotation) != 4
+                    or not all(type(value) in (int, float) and -2 <= value <= 2
+                               for value in (*position, *rotation))
+                    or not math.isclose(math.hypot(*rotation), 1.0, abs_tol=1e-6)):
+                raise cell.RestartRequired("Invalid committed workpiece pose")
+        ids = [*(placement["id"] for placement in self.placed.values()), *self.support_ids.values()]
         if self.missed is not None:
             ids.append(self.missed[1])
         if any(type(entity) is not int or entity <= 0 for entity in ids) or len(ids) != len(set(ids)):
@@ -152,7 +166,7 @@ class TrayState:
 
     def save(self, pending=None):
         cell.write_checkpoint(self.path, json.dumps({
-            "layout": self.layout, "icon": self.icon, "placed": self.placed,
+            "version": CHECKPOINT_VERSION, "layout": self.layout, "icon": self.icon, "placed": self.placed,
             "missed": self.missed, "supports": self.support_ids, "pending": pending,
         }) + "\n")
 
@@ -165,8 +179,11 @@ class TrayState:
             raise cell.RestartRequired("Unexpected joint topics; redeploy the cell")
         for key in self.placed:
             topic = self.slots[key].topic
-            for providers in cell.joint_endpoints(self.ip, topic + "/detach"):
-                cell.require_provider(providers, self.ip, topic)
+            for command in ("attach", "detach"):
+                command_topic = topic + "/" + command
+                publishers, subscribers = cell.joint_endpoints(self.ip, command_topic)
+                cell.require_provider(publishers, self.ip, topic + "/state")
+                cell.require_provider(subscribers, self.ip, command_topic)
         expected_names = set(self.support_ids) | {self.slots[key].name for key in self.placed}
         if self.missed is not None:
             expected_names.add(self.slots[self.missed[0]].name)
@@ -183,17 +200,20 @@ class TrayState:
             for name, entity in self.support_ids.items():
                 if scene[name]["id"] != entity or not support_ok(scene[name], self.supports[name][0]):
                     raise cell.RestartRequired("Pallet support changed; redeploy the cell")
-            for key, entity in self.placed.items():
+            for key, placement in self.placed.items():
                 slot = self.slots[key]
-                pose = cell.checked_part(scene, entity, slot.name)
+                pose = cell.checked_part(scene, placement["id"], slot.name)
                 position, rotation = cell.position(pose), cell.quaternion(pose)
                 expected = (0, 0, math.sin(-slot.yaw / 2), math.cos(slot.yaw / 2))
                 if (math.dist(position, slot.center) > cell.POSE_TOLERANCE
                         or cell.angle_between(rotation, expected) > math.radians(3)):
                     raise cell.RestartRequired(f"Placed workpiece left verified slot {key}")
+                if (math.dist(position, placement["position"]) > SETTLED_POSITION_TOLERANCE
+                        or cell.angle_between(rotation, placement["rotation"]) > SETTLED_ANGLE_TOLERANCE):
+                    raise cell.RestartRequired(f"Placed workpiece drifted from committed pose in slot {key}")
                 first_position, first_rotation = baseline.setdefault(key, (position, rotation))
-                if (math.dist(position, first_position) > 0.001
-                        or cell.angle_between(rotation, first_rotation) > math.radians(0.5)):
+                if (math.dist(position, first_position) > SETTLED_POSITION_TOLERANCE
+                        or cell.angle_between(rotation, first_rotation) > SETTLED_ANGLE_TOLERANCE):
                     raise cell.RestartRequired(f"Placed workpiece is moving in slot {key}")
             if self.missed is not None:
                 key, entity = self.missed
@@ -272,8 +292,8 @@ def execute(args, slots):
             raise cell.RestartRequired("M3 checkpoint exists; redeploy before palletizing")
         state = TrayState(marker.with_suffix(".pallet.json"), slots, ip, cell.instance(icon))
         check_instances(gazebo, icon)
-        for key, entity in state.placed.items():
-            print(f"Occupied {key}: {slots[key].name} entity {entity}", flush=True)
+        for key, placement in state.placed.items():
+            print(f"Occupied {key}: {slots[key].name} entity {placement['id']}", flush=True)
         slot = state.select(args.slot)
         if args.status or slot is None:
             print(f"Verified occupancy: {len(state.placed)}/{len(slots)}", flush=True)
@@ -285,7 +305,7 @@ def execute(args, slots):
                 print(f"Filling {slot.key} at {slot.center}", flush=True)
                 try:
                     with cell.Arm(args.grpcurl, descriptor, endpoint) as arm:
-                        cell.cycle(arm, args.miss, marker, ip, pallet=transfer)
+                        position, rotation = cell.cycle(arm, args.miss, marker, ip, pallet=transfer)
                 except cell.FailedGrasp:
                     state.missed = (slot.key, transfer.part_id)
                     check_instances(gazebo, icon)
@@ -293,7 +313,7 @@ def execute(args, slots):
                     state.save()
                     raise
                 state.missed = None
-                state.placed[slot.key] = transfer.part_id
+                state.placed[slot.key] = {"id": transfer.part_id, "position": position, "rotation": rotation}
                 check_instances(gazebo, icon)
                 scene = state.verify()
                 state.save()

@@ -653,11 +653,15 @@ def cycle(arm, miss, marker, ip, source_yaw=0.0, destination_yaw=SWEEP, *, palle
             joint_command("detached", "detach", ip, slot.topic)
         attachment = None
 
+    settled_pose = None
+
     def verify():
+        nonlocal settled_pose
         if pallet is not None:
             require_stationary_home(arm)
         final, rotation, separation = settled_placement(poses, destination,
                                                         destination_yaw - source_yaw, part_id, part_name)
+        settled_pose = (final, rotation)
         print(f"PASS final part center {final} m, orientation {rotation}; "
               f"release verified after return home (tool separation {separation:.4f} m)", flush=True)
 
@@ -670,6 +674,8 @@ def cycle(arm, miss, marker, ip, source_yaw=0.0, destination_yaw=SWEEP, *, palle
         if pallet is not None:
             require_stationary_home(arm)
         raise FailedGrasp("Grasp unconfirmed; transfer skipped, arm returned home")
+
+    return settled_pose
 
 
 def settled_placement(sample, destination=DESTINATION, sweep=SWEEP, part_id=None, part_name=PART):

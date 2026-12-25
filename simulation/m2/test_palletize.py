@@ -2,6 +2,8 @@ import json
 import math
 from pathlib import Path
 import tempfile
+import sys
+import subprocess
 import unittest
 from unittest.mock import patch
 
@@ -11,6 +13,11 @@ import run as cell
 
 def default_slots():
     return m4.slots_from_config(json.loads(Path(m4.__file__).with_name("tray.json").read_text()))
+
+
+def placement(slot, entity):
+    return {"id": entity, "position": slot.center,
+            "rotation": (0, 0, math.sin(-slot.yaw / 2), math.cos(slot.yaw / 2))}
 
 
 class PalletTests(unittest.TestCase):
@@ -43,7 +50,7 @@ class PalletTests(unittest.TestCase):
             slots = default_slots()
             tray = m4.TrayState(path, slots, "10.0.0.1", ("icon", "container"))
             tray.support_ids = {m4.TRAY: 50, m4.SOURCE_SUPPORT: 51}
-            tray.placed = {"r1c1": 52}
+            tray.placed = {"r1c1": placement(slots["r1c1"], 52)}
             tray.missed = ("r1c2", 53)
             tray.save()
             resumed = m4.TrayState(path, slots, "10.0.0.1", ("icon", "container"))
@@ -86,7 +93,7 @@ class PalletTests(unittest.TestCase):
             run.return_value = ""
             state = m4.TrayState(Path(tmp) / "pallet.json", slots, "10.0.0.1", ("icon", "container"))
             slot = slots["r1c1"]
-            state.placed = {slot.key: 55}
+            state.placed = {slot.key: placement(slot, 55)}
             run.return_value = "\n".join(slot.topic + "/" + suffix for suffix in ("attach", "detach", "state"))
             pose = {"id": 55, "position": dict(zip("xyz", slot.center, strict=True)),
                     "orientation": {"z": math.sin(-slot.yaw / 2), "w": math.cos(slot.yaw / 2)}}
@@ -98,3 +105,68 @@ class PalletTests(unittest.TestCase):
             pose["id"] = 100
             with self.assertRaisesRegex(RuntimeError, "identity changed"):
                 state.verify()
+
+    def test_oversized_grid_integer_has_normal_cli_diagnostic(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            grid = Path(tmp) / "grid.json"
+            config = json.loads(Path(m4.__file__).with_name("tray.json").read_text())
+            for key, message in (("origin_xy_m", "Tray origin is outside"),
+                                 ("pitch_xy_m", "Tray pitch must be between")):
+                with self.subTest(key=key):
+                    grid.write_text(json.dumps(config | {key: [10**400, 0.14]}))
+                    result = subprocess.run([sys.executable, "-B", m4.__file__, "--grid", str(grid)],
+                                            capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 1)
+                    self.assertTrue(result.stderr.startswith("Palletizing stopped: " + message))
+                    self.assertEqual(result.stdout, "")
+
+    @patch.object(cell.time, "sleep")
+    @patch.object(cell, "topic_endpoints")
+    @patch.object(cell, "run")
+    @patch.object(cell, "poses")
+    def test_reopened_checkpoint_validates_wiring_and_committed_pose(self, poses, run, endpoints, _sleep):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "pallet.json"
+            slots = default_slots()
+            slot = slots["r1c1"]
+            icon = ("icon", "container")
+            ip = "10.0.0.1"
+            poses.return_value, run.return_value = {}, ""
+            tray = m4.TrayState(path, slots, ip, icon)
+            tray.support_ids = {m4.TRAY: 50, m4.SOURCE_SUPPORT: 51}
+            tray.placed = {slot.key: placement(slot, 55)}
+            tray.save()
+            scene = {name: {"id": entity, "position": dict(zip("xyz", tray.supports[name][0])),
+                            "orientation": {"w": 1}} for name, entity in tray.support_ids.items()}
+            scene[slot.name] = {"id": 55, "position": dict(zip("xyz", slot.center)),
+                                "orientation": dict(zip("xyzw", tray.placed[slot.key]["rotation"]))}
+            poses.return_value = scene
+            provider = {f"tcp://{ip}:1"}
+            wiring = {slot.topic + "/" + command: (set(), provider) for command in ("attach", "detach")}
+            wiring[slot.topic + "/state"] = (provider, set())
+            run.return_value = "\n".join(wiring)
+            endpoints.side_effect = wiring.__getitem__
+            m4.TrayState(path, slots, ip, icon)
+            for command in ("attach", "detach"):
+                topic = slot.topic + "/" + command
+                for invalid in (({"tcp://10.0.0.2:2"}, provider), (set(), set()),
+                                (set(), {"tcp://10.0.0.2:2"})):
+                    with self.subTest(topic=topic, invalid=invalid):
+                        wiring[topic] = invalid
+                        with self.assertRaisesRegex(RuntimeError, "Unexpected"):
+                            m4.TrayState(path, slots, ip, icon)
+                wiring[topic] = (set(), provider)
+            scene[slot.name]["position"]["x"] += 0.007
+            with self.assertRaisesRegex(cell.RestartRequired, "drifted from committed pose"):
+                m4.TrayState(path, slots, ip, icon)
+            scene[slot.name]["position"]["x"] -= 0.007
+            yaw = -slot.yaw + math.radians(1)
+            scene[slot.name]["orientation"] = {"z": math.sin(yaw / 2), "w": math.cos(yaw / 2)}
+            with self.assertRaisesRegex(cell.RestartRequired, "drifted from committed pose"):
+                m4.TrayState(path, slots, ip, icon)
+            legacy = json.loads(path.read_text())
+            del legacy["version"]
+            legacy["placed"] = {slot.key: 55}
+            path.write_text(json.dumps(legacy))
+            with self.assertRaisesRegex(cell.RestartRequired, "no supported committed pose baseline"):
+                m4.TrayState(path, slots, ip, icon)

@@ -12,7 +12,7 @@ M4 needs to fill a small tray in the managed KUKA simulation and keep each earli
 
 Generate a rectangular grid in the Gazebo world. Compute downward-facing contact and approach joints from the pinned KR 10 R1100-2 geometry on the elbow branch used by M3. Run the shared guarded pick-and-place cycle per slot. Use a new dynamic workpiece and detachable-joint namespace for each slot, with a common source support and a static tray plate.
 
-Bind a durable checkpoint to the Gazebo instance, ICON instance, layout, support IDs and placed workpiece IDs. Flush a pending slot before scene mutation. After acknowledged release, stationary home and settled pose verification, recheck every occupied slot before recording completion. A verified geometric miss keeps its unattached source part for an ID-checked retry. Any other interrupted pending cycle requires redeployment.
+Bind a durable checkpoint to the Gazebo instance, ICON instance, layout, support IDs, placed workpiece IDs and settled poses. Recheck the occupied slots against those baseline poses and bind their state, attach and detach endpoints to the managed Gazebo instance. Require redeployment for legacy checkpoints without a baseline. Flush a pending slot before scene mutation. After acknowledged release, stationary home and settled pose verification, recheck every occupied slot before recording completion. A verified geometric miss keeps its unattached source part for an ID-checked retry. Any other interrupted pending cycle requires redeployment.
 
 ## Consequences
 
