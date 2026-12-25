@@ -109,8 +109,8 @@ def create_model(sdf, point):
             f'pose {{position {{x: {x} y: {y} z: {z}}} orientation {{w: 1}}}}')
 
 
-def checked_part(scene, expected_id):
-    part = scene.get(PART)
+def checked_part(scene, expected_id, name=PART):
+    part = scene.get(name)
     if part is None or part["id"] != expected_id:
         raise RuntimeError("Workpiece identity changed; restart required")
     return part
@@ -118,6 +118,8 @@ def checked_part(scene, expected_id):
 
 def spawn_part(point, retained, source=SOURCE, destination=DESTINATION):
     scene = poses()
+    if any(name.startswith("m4_") for name in scene):
+        raise RestartRequired("M4 pallet scene is loaded; redeploy before running M3")
     existing = scene.get(PART)
     if retained is not None:
         checked_part(scene, retained)
@@ -168,7 +170,7 @@ def require_provider(endpoints, ip, topic):
 
 
 def joint_endpoints(ip, command_topic):
-    state_topic = JOINT_TOPIC + "/state"
+    state_topic = (command_topic.rsplit("/", 1)[0] or JOINT_TOPIC) + "/state"
     publishers, subscribers = topic_endpoints(state_topic)
     command_publishers, command_subscribers = topic_endpoints(command_topic)
     if subscribers or command_publishers:
@@ -181,7 +183,7 @@ def joint_endpoints(ip, command_topic):
 
 
 def joint_state(expected, command, ip, command_topic):
-    state_topic = JOINT_TOPIC + "/state"
+    state_topic = (command_topic.rsplit("/", 1)[0] or JOINT_TOPIC) + "/state"
     listener = None
     try:
         publishers, command_subscribers = joint_endpoints(ip, command_topic)
@@ -217,16 +219,16 @@ def joint_state(expected, command, ip, command_topic):
     print(f"Gazebo fixed joint: {expected}", flush=True)
 
 
-def attach_joint(parent, reuse, ip):
+def attach_joint(parent, reuse, ip, part_name=PART, joint_topic=JOINT_TOPIC):
     if not reuse:
         # The distinct alias prevents an unpatched server from silently auto-attaching.
         plugin = "gz::sim::systems::WorkcellDetachableJoint"
-        xml = (f"<parent_link>tool0</parent_link><child_model>{PART}</child_model>"
+        xml = (f"<parent_link>tool0</parent_link><child_model>{part_name}</child_model>"
                "<child_link>body</child_link><initial_attach>false</initial_attach>"
-               f"<attach_topic>{JOINT_TOPIC}/attach</attach_topic>"
-               f"<detach_topic>{JOINT_TOPIC}/detach</detach_topic>"
-               f"<output_topic>{JOINT_TOPIC}/state</output_topic>")
-        attach_topic = JOINT_TOPIC + "/attach"
+               f"<attach_topic>{joint_topic}/attach</attach_topic>"
+               f"<detach_topic>{joint_topic}/detach</detach_topic>"
+               f"<output_topic>{joint_topic}/state</output_topic>")
+        attach_topic = joint_topic + "/attach"
         try:
             if any(joint_endpoints(ip, attach_topic)):
                 raise RuntimeError("Joint endpoints already exist before plugin install")
@@ -245,11 +247,14 @@ def attach_joint(parent, reuse, ip):
             raise RuntimeError(
                 f"Joint installation not confirmed ({exc}); restart required before further motion"
             ) from exc
-    joint_command("attached", "attach", ip)
+    if joint_topic == JOINT_TOPIC:
+        joint_command("attached", "attach", ip)
+    else:
+        joint_command("attached", "attach", ip, joint_topic)
 
 
-def joint_command(expected, command, ip):
-    topic = JOINT_TOPIC + "/" + command
+def joint_command(expected, command, ip, joint_topic=JOINT_TOPIC):
+    topic = joint_topic + "/" + command
     joint_state(expected, lambda: run("gz", "topic", "-t", topic,
                                       "-m", "gz.msgs.Empty", "-p", "", env=GAZEBO), ip, topic)
 
@@ -269,8 +274,8 @@ def multiply(a, b):
             w*l + x*k - y*j + z*m, w*m - x*j - y*k - z*l)
 
 
-def relative_pose(scene):
-    tool, part = scene["tool0"], scene[PART]
+def relative_pose(scene, part_name=PART):
+    tool, part = scene["tool0"], scene[part_name]
     x, y, z, w = quaternion(tool)
     inverse = (-x, -y, -z, w)
     delta = tuple(b - a for a, b in zip(position(tool), position(part)))
@@ -494,9 +499,13 @@ def reusable_part(marker, ip):
 
 
 def record_state(marker, state, part_id):
+    write_checkpoint(marker, f"{state} {part_id}\n")
+
+
+def write_checkpoint(marker, content):
     pending = marker.with_suffix(".tmp")
     with pending.open("w") as output:
-        output.write(f"{state} {part_id}\n")
+        output.write(content)
         output.flush()
         os.fsync(output.fileno())
     pending.replace(marker)
@@ -546,8 +555,13 @@ def require_stationary_home(arm):
           f"max speed={max_speed:.6f} rad/s", flush=True)
 
 
-def cycle(arm, miss, marker, ip, source_yaw=0.0, destination_yaw=SWEEP):
+def cycle(arm, miss, marker, ip, source_yaw=0.0, destination_yaw=SWEEP, *, pallet=None):
     source, destination = station_point(source_yaw), station_point(destination_yaw)
+    slot = pallet.slot if pallet is not None else None
+    part_name = PART if slot is None else slot.name
+    if slot is not None:
+        destination, destination_yaw = slot.center, slot.yaw
+
     def joints_at(yaw, lift=0):
         return [yaw, -math.pi / 2, math.pi / 2 - lift, 0, math.pi / 2 + lift, 0]
 
@@ -558,14 +572,17 @@ def cycle(arm, miss, marker, ip, source_yaw=0.0, destination_yaw=SWEEP):
         "destination": joints_at(destination_yaw),
         "home": HOME_JOINTS,
     }
+    if pallet is not None:
+        goals.update(destination_approach=slot.approach_joints, destination=slot.contact_joints)
     identifiers = {name: index for index, name in enumerate(goals, 1)}
     initial = (source[0], source[1] + 0.100, source[2]) if miss else source
     print(f"Gazebo world frames: source={source}, destination={destination}, "
           f"home_joints={HOME_JOINTS}", flush=True)
-    retained = reusable_part(marker, ip)
+    retained = reusable_part(marker, ip) if pallet is None else None
     require_stationary_home(arm)
     arm.add_actions(goals)
-    part_id = spawn_part(initial, retained, source, destination)
+    part_id = (spawn_part(initial, retained, source, destination) if pallet is None
+               else pallet.replenish(initial))
     if retained is not None and part_id != retained:
         raise RuntimeError("Workpiece changed during detached reset; restart required")
     attachment = None
@@ -573,9 +590,13 @@ def cycle(arm, miss, marker, ip, source_yaw=0.0, destination_yaw=SWEEP):
 
     def observe():
         if attachment is not None:
-            offset, rotation = relative_pose(poses())
-            carry_drift.append((math.dist(offset, attachment[0]),
-                                angle_between(rotation, attachment[1])))
+            scene = poses()
+            checked_part(scene, part_id, part_name)
+            offset, rotation = relative_pose(scene, part_name)
+            drift = math.dist(offset, attachment[0]), angle_between(rotation, attachment[1])
+            if slot is not None and (drift[0] > POSE_TOLERANCE or drift[1] > math.radians(3)):
+                raise RestartRequired("Sampled carry drift exceeded the hold tolerance; redeploy the cell")
+            carry_drift.append(drift)
 
     def move(name):
         print(name, flush=True)
@@ -584,6 +605,8 @@ def cycle(arm, miss, marker, ip, source_yaw=0.0, destination_yaw=SWEEP):
             yaw = source_yaw if name.startswith("source") else destination_yaw
             expected = (station_point(yaw, 0.524766, 0.896277) if name.endswith("approach")
                         else station_point(yaw, height=source[2] + PART_HALF_HEIGHT))
+            if pallet is not None and name.startswith("destination"):
+                expected = slot.approach if name.endswith("approach") else slot.contact
             center, direction = tip(poses()["tool0"])
             check_near(center, expected, f"{name} tool frame in Gazebo world")
             if direction[2] > -0.996:
@@ -593,38 +616,48 @@ def cycle(arm, miss, marker, ip, source_yaw=0.0, destination_yaw=SWEEP):
         nonlocal attachment
         scene = poses()
         center, direction = tip(scene["tool0"])
-        part = position(checked_part(scene, part_id))
+        part = position(checked_part(scene, part_id, part_name))
         top = (part[0], part[1], part[2] + PART_HALF_HEIGHT)
         print(f"Vacuum on: distal face {center}, workpiece top {top}", flush=True)
         if math.dist(center, top) > POSE_TOLERANCE or direction[2] > -0.996:
             return False
-        marker.parent.mkdir(parents=True, exist_ok=True)
-        record_state(marker, "pending", part_id)
-        attach_joint(scene["kuka_rsi_hal_module"], retained is not None, ip)
-        attachment = relative_pose(poses())
+        if pallet is None:
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            record_state(marker, "pending", part_id)
+            attach_joint(scene["kuka_rsi_hal_module"], retained is not None, ip)
+        else:
+            attach_joint(scene["kuka_rsi_hal_module"], False, ip, part_name, slot.topic)
+        scene = poses()
+        checked_part(scene, part_id, part_name)
+        attachment = relative_pose(scene, part_name)
         return True
 
     def lift():
         move("source_approach")
         scene = poses()
-        height = position(checked_part(scene, part_id))[2] - initial[2]
+        height = position(checked_part(scene, part_id, part_name))[2] - initial[2]
         print(f"Source approach tool frame: {tip(scene['tool0'])[0]}; part lift: {height:.4f} m", flush=True)
         if height < 0.075:
             raise RuntimeError("Grasp confirmation failed: workpiece did not lift")
 
     def release():
         nonlocal attachment
-        check_near(position(checked_part(poses(), part_id)), destination, "placement before release")
+        check_near(position(checked_part(poses(), part_id, part_name)), destination, "placement before release")
         print(f"Carry samples={len(carry_drift)}, max tool-relative drift="
               f"{max(d[0] for d in carry_drift):.6f} m, "
               f"{math.degrees(max(d[1] for d in carry_drift)):.4f} degrees", flush=True)
-        joint_command("detached", "detach", ip)
-        record_state(marker, "detached", part_id)
+        if pallet is None:
+            joint_command("detached", "detach", ip)
+            record_state(marker, "detached", part_id)
+        else:
+            joint_command("detached", "detach", ip, slot.topic)
         attachment = None
 
     def verify():
+        if pallet is not None:
+            require_stationary_home(arm)
         final, rotation, separation = settled_placement(poses, destination,
-                                                        destination_yaw - source_yaw, part_id)
+                                                        destination_yaw - source_yaw, part_id, part_name)
         print(f"PASS final part center {final} m, orientation {rotation}; "
               f"release verified after return home (tool separation {separation:.4f} m)", flush=True)
 
@@ -633,18 +666,20 @@ def cycle(arm, miss, marker, ip, source_yaw=0.0, destination_yaw=SWEEP):
                     release, lambda: move("destination_approach"), lambda: move("home"), verify):
         move("source_approach")
         move("home")
-        check_near(position(checked_part(poses(), part_id)), initial, "failed grasp must leave part in place")
+        check_near(position(checked_part(poses(), part_id, part_name)), initial, "failed grasp must leave part in place")
+        if pallet is not None:
+            require_stationary_home(arm)
         raise FailedGrasp("Grasp unconfirmed; transfer skipped, arm returned home")
 
 
-def settled_placement(sample, destination=DESTINATION, sweep=SWEEP, part_id=None):
+def settled_placement(sample, destination=DESTINATION, sweep=SWEEP, part_id=None, part_name=PART):
     expected_rotation = (0, 0, math.sin(-sweep / 2), math.cos(sweep / 2))
     baseline = None
     for index in range(5):
         if index:
             time.sleep(0.125)
         scene = sample()
-        part = scene[PART] if part_id is None else checked_part(scene, part_id)
+        part = scene[PART] if part_id is None else checked_part(scene, part_id, part_name)
         final = position(part)
         rotation = quaternion(part)
         separation = math.dist(tip(scene["tool0"])[0], final)
@@ -660,6 +695,20 @@ def settled_placement(sample, destination=DESTINATION, sweep=SWEEP, part_id=None
     return final, rotation, separation
 
 
+@contextmanager
+def icon_descriptor(core):
+    with tempfile.TemporaryDirectory() as scratch:
+        descriptor = str(Path(scratch) / "icon.protoset")
+        core = core.resolve()
+        run(str(core / "bazel-out/linux_x86_64-opt-exec/bin/external/protobuf+/protoc"),
+            "-I", str(core / "intrinsic_apis"), "-I", str(core / "bazel-intrinsic-core/external/googleapis+"),
+            "-I", str(core / "bazel-intrinsic-core/external/protobuf+/src"),
+            "--include_imports", "--descriptor_set_out=" + descriptor,
+            str(core / "intrinsic_apis/intrinsic/icon/proto/v1/service.proto"),
+            str(core / "intrinsic_apis/intrinsic/icon/actions/point_to_point_move.proto"))
+        yield descriptor
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--core", type=Path, default=Path.home() / "intrinsic-core")
@@ -672,15 +721,7 @@ def main():
         parser.error("--cycles must be positive and --miss requires one cycle")
     angles = station_angles(args.stations)
     gazebo, icon = require_simulation()
-    with tempfile.TemporaryDirectory() as scratch:
-        descriptor = str(Path(scratch) / "icon.protoset")
-        core = args.core.resolve()
-        run(str(core / "bazel-out/linux_x86_64-opt-exec/bin/external/protobuf+/protoc"),
-            "-I", str(core / "intrinsic_apis"), "-I", str(core / "bazel-intrinsic-core/external/googleapis+"),
-            "-I", str(core / "bazel-intrinsic-core/external/protobuf+/src"),
-            "--include_imports", "--descriptor_set_out=" + descriptor,
-            str(core / "intrinsic_apis/intrinsic/icon/proto/v1/service.proto"),
-            str(core / "intrinsic_apis/intrinsic/icon/actions/point_to_point_move.proto"))
+    with icon_descriptor(args.core) as descriptor:
         marker = attempt_marker(gazebo)
         marker.parent.mkdir(parents=True, exist_ok=True)
         with marker.with_suffix(".lock").open("a") as lock, icon_endpoint(icon) as endpoint:
@@ -688,6 +729,8 @@ def main():
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as exc:
                 raise RuntimeError("Another cycle runner controls this scene") from exc
+            if marker.with_suffix(".pallet.json").exists():
+                raise RestartRequired("M4 checkpoint exists; redeploy before running M3")
             for number in range(1, args.cycles + 1):
                 if instance(ready_pod("rs-gazebo-simulator-0")) != instance(gazebo) or (
                         instance(ready_pod("rs-icon-0")) != instance(icon)):
