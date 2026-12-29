@@ -444,7 +444,9 @@ class Arm:
             })
         self.request({"addActionsAndReactions": {"actionInstances": actions}})
 
-    def move(self, identifier, goal, during_motion):
+    def move(self, identifier, goal, during_motion, *, start_deadline=None):
+        if start_deadline is not None and time.monotonic() >= start_deadline:
+            raise ValueError("Native perception expired before first motion dispatch")
         self.request({"startActionsRequest": {"actionInstanceIds": [str(identifier)]}})
         deadline = time.monotonic() + 15
         stable = 0
@@ -555,36 +557,68 @@ def require_stationary_home(arm):
           f"max speed={max_speed:.6f} rad/s", flush=True)
 
 
-def cycle(arm, miss, marker, ip, source_yaw=0.0, destination_yaw=SWEEP, *, pallet=None):
+def cycle(arm, miss, marker, ip, source_yaw=0.0, destination_yaw=SWEEP, *, pallet=None, perceive_source=None, fixture_yaw=None):
     source, destination = station_point(source_yaw), station_point(destination_yaw)
     slot = pallet.slot if pallet is not None else None
     part_name = PART if slot is None else slot.name
     if slot is not None:
         destination, destination_yaw = slot.center, slot.yaw
 
-    def joints_at(yaw, lift=0):
-        return [yaw, -math.pi / 2, math.pi / 2 - lift, 0, math.pi / 2 + lift, 0]
+    def motion_goals(yaw):
+        def joints_at(yaw, lift=0):
+            return [yaw, -math.pi / 2, math.pi / 2 - lift, 0, math.pi / 2 + lift, 0]
 
-    goals = {
-        "source_approach": joints_at(source_yaw, 0.20),
-        "source": joints_at(source_yaw),
-        "destination_approach": joints_at(destination_yaw, 0.20),
-        "destination": joints_at(destination_yaw),
-        "home": HOME_JOINTS,
-    }
-    if pallet is not None:
-        goals.update(destination_approach=slot.approach_joints, destination=slot.contact_joints)
-    identifiers = {name: index for index, name in enumerate(goals, 1)}
-    initial = (source[0], source[1] + 0.100, source[2]) if miss else source
+        goals = {
+            "source_approach": joints_at(yaw, 0.20),
+            "source": joints_at(yaw),
+            "destination_approach": joints_at(destination_yaw, 0.20),
+            "destination": joints_at(destination_yaw),
+            "home": HOME_JOINTS,
+        }
+        if slot is not None:
+            goals.update(destination_approach=slot.approach_joints, destination=slot.contact_joints)
+        return goals
+
+    if perceive_source is not None and pallet is not None:
+        raise ValueError("Native source selection is only supported for a single part")
+    if fixture_yaw is not None and (perceive_source is None or not -0.10 <= fixture_yaw <= 0.10):
+        raise ValueError("Fixture yaw requires native perception and the validated source arc")
+    fixture = source if fixture_yaw is None else station_point(fixture_yaw)
+    initial = (fixture[0], fixture[1] + 0.100, fixture[2]) if miss else fixture
     print(f"Gazebo world frames: source={source}, destination={destination}, "
           f"home_joints={HOME_JOINTS}", flush=True)
     retained = reusable_part(marker, ip) if pallet is None else None
     require_stationary_home(arm)
-    arm.add_actions(goals)
+    if perceive_source is None:
+        goals = motion_goals(source_yaw)
+        arm.add_actions(goals)
     part_id = (spawn_part(initial, retained, source, destination) if pallet is None
                else pallet.replenish(initial))
     if retained is not None and part_id != retained:
         raise RuntimeError("Workpiece changed during detached reset; restart required")
+    start_deadline = None
+    if perceive_source is not None:
+        estimate, start_deadline = perceive_source()
+        if miss and not estimate.outside_source:
+            raise ValueError("Negative trial unexpectedly produced an eligible native pick")
+        if not miss and estimate.outside_source:
+            raise ValueError("Native estimate is outside the source translation envelope")
+        actual = position(checked_part(poses(), part_id))
+        if miss:
+            check_near(actual, initial, "negative fixture position")
+            check_near(estimate.point, actual, "negative native localization")
+            require_stationary_home(arm)
+            print(f"PASS native negative: localized outside source envelope; "
+                  f"estimate={estimate.point}, fixture={actual}; arm remained home", flush=True)
+            return
+        source_yaw = estimate.yaw
+        source = station_point(source_yaw)
+        # Simulator truth is a veto only. The native estimate supplies A1.
+        check_near(actual, source, "native source verification")
+        print(f"Native source A1: {source_yaw:.6f} rad", flush=True)
+        goals = motion_goals(source_yaw)
+        arm.add_actions(goals)
+    identifiers = {name: index for index, name in enumerate(goals, 1)}
     attachment = None
     carry_drift = []
 
@@ -599,8 +633,13 @@ def cycle(arm, miss, marker, ip, source_yaw=0.0, destination_yaw=SWEEP, *, palle
             carry_drift.append(drift)
 
     def move(name):
+        nonlocal start_deadline
         print(name, flush=True)
-        arm.move(identifiers[name], goals[name], observe)
+        if name == "source_approach" and start_deadline is not None:
+            arm.move(identifiers[name], goals[name], observe, start_deadline=start_deadline)
+            start_deadline = None
+        else:
+            arm.move(identifiers[name], goals[name], observe)
         if name != "home":
             yaw = source_yaw if name.startswith("source") else destination_yaw
             expected = (station_point(yaw, 0.524766, 0.896277) if name.endswith("approach")
@@ -715,13 +754,15 @@ def icon_descriptor(core):
         yield descriptor
 
 
-def main():
+def main(native=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--core", type=Path, default=Path.home() / "intrinsic-core")
     parser.add_argument("--grpcurl", default=str(Path.home() / "bin/grpcurl"))
     parser.add_argument("--miss", action="store_true", help="offset the part and expect no transfer")
     parser.add_argument("--cycles", type=int, default=1, help="number of nominal cycles in the same scene")
     parser.add_argument("--stations", type=Path, help="station angle configuration JSON")
+    if native is not None:
+        native.add_arguments(parser)
     args = parser.parse_args()
     if args.cycles < 1 or (args.miss and args.cycles != 1):
         parser.error("--cycles must be positive and --miss requires one cycle")
@@ -744,7 +785,13 @@ def main():
                 print(f"Cycle {number}/{args.cycles}, Gazebo {instance(gazebo)}", flush=True)
                 with Arm(args.grpcurl, descriptor, endpoint) as arm:
                     try:
-                        cycle(arm, args.miss, marker, gazebo["status"]["podIP"], *angles)
+                        perceive = None
+                        if native is not None:
+                            def perceive():
+                                return native.select_source(args, arm, gazebo, icon, angles[1])
+                        cycle(arm, args.miss, marker, gazebo["status"]["podIP"], *angles,
+                              perceive_source=perceive,
+                              fixture_yaw=args.fixture_yaw if native is not None else None)
                     except (RuntimeError, ValueError, OSError, KeyError, subprocess.SubprocessError) as exc:
                         if marker.exists() and marker.read_text().startswith("pending ") and (
                                 "restart required" not in str(exc)):

@@ -1,0 +1,6 @@
+metadata {
+  id { package: "io.github.ivanrulik.workcell_lab" name: "rgbd_scene" }
+  vendor { display_name: "Workcell Lab" }
+  display_name: "Fixed simulated RGB-D camera"
+  asset_tag: ASSET_TAG_CAMERA
+}
