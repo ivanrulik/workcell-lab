@@ -16,6 +16,7 @@ Status values: **Accepted**, **Proposed**, **Superseded**. Keep a superseded rec
 | [0006](0006-m3-reattach.md) | Reattach the retained Gazebo joint | Accepted |
 | [0007](0007-m3-stations-and-recovery.md) | Configurable stations and interruption recovery | Accepted |
 | [0008](0008-m4-palletizing.md) | Generate tray slots and retain verified occupancy | Accepted |
+| [0009](0009-m5-native-perception.md) | Use native Intrinsic RGB-D for source selection | Proposed |
 
 ## Template
 

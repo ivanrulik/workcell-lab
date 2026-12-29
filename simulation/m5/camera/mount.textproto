@@ -1,0 +1,12 @@
+updates {
+  update_transform {
+    node_a { by_name { object { object_name: "root" } } }
+    node_b { by_name { object { object_name: "workcell_rgbd" } } }
+    node_to_update { by_name { object { object_name: "workcell_rgbd" } } }
+    a_t_b {
+      position { x: 0.54 z: 1.45 }
+      # Gazebo's +X view direction points down the world Z axis.
+      orientation { y: 0.7071067811865476 w: 0.7071067811865476 }
+    }
+  }
+}

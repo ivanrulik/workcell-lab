@@ -39,6 +39,8 @@ The roadmap uses M for milestone. Each milestone ends with a visible result and 
 - Document GPU and model requirements before making this a standard path.
 - **Done when:** a simulated part can be localized and handled from more than one starting pose, with measured success and failure cases.
 
+See the [M5 runbook](m5-native-perception.md) for setup and verification status.
+
 ## M6 — Additional robot and physical deployment study
 
 - Evaluate Fairino support as a separate integration, starting from its published ROS 2 tooling and Intrinsic Core's hardware abstraction requirements.

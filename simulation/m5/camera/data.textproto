@@ -1,0 +1,11 @@
+metadata {
+  id { package: "io.github.ivanrulik.workcell_lab" name: "rgbd_config" }
+  vendor { display_name: "Workcell Lab" }
+  display_name: "Workcell RGB-D configuration"
+}
+data {
+  [type.googleapis.com/intrinsic_proto.perception.v1.CameraConfig] {
+    intrinsic_runtime { name: "intrinsic_runtime" }
+    identifier { ros { device_id: "workcell_rgbd" driver_type: "orbbec" } }
+  }
+}

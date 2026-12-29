@@ -1,0 +1,12 @@
+metadata {
+  id { package: "io.github.ivanrulik.workcell_lab" name: "rgbd_device" }
+  vendor { display_name: "Workcell Lab" }
+  display_name: "Workcell simulated RGB-D device"
+  asset_tags: ASSET_TAG_CAMERA
+}
+graph {
+  nodes { key: "scene_object" value { asset: "io.github.ivanrulik.workcell_lab.rgbd_scene" } }
+  nodes { key: "service" value { asset: "ai.intrinsic.ros_camera_service" } }
+  nodes { key: "config" value { asset: "io.github.ivanrulik.workcell_lab.rgbd_config" } }
+  edges { source: "config" target: "service" configures {} }
+}

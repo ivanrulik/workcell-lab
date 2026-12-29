@@ -1,0 +1,38 @@
+<?xml version="1.0"?>
+<sdf version="1.10">
+  <model name="workcell_rgbd">
+    <static>true</static>
+    <link name="body">
+      <sensor name="rgbd" type="rgbd_camera">
+        <always_on>true</always_on>
+        <update_rate>10</update_rate>
+        <camera name="rgbd_lens">
+          <horizontal_fov>1.0471975511965976</horizontal_fov>
+          <image>
+            <width>640</width>
+            <height>480</height>
+            <format>R8G8B8</format>
+          </image>
+          <!-- 640 px at 60 degrees, square pixels, centered optical axis. -->
+          <lens>
+            <intrinsics>
+              <fx>554.2562584220408</fx>
+              <fy>554.2562584220408</fy>
+              <cx>320</cx>
+              <cy>240</cy>
+            </intrinsics>
+          </lens>
+          <clip><near>0.1</near><far>3.0</far></clip>
+          <depth_camera>
+            <clip><near>0.1</near><far>3.0</far></clip>
+          </depth_camera>
+        </camera>
+      </sensor>
+    </link>
+    <plugin filename="static://intrinsic::simulation::MultiCameraPlugin"
+            name="intrinsic::simulation::MultiCameraPlugin">
+      <sensor><id>1</id><name>rgbd</name><image_type>intensity</image_type></sensor>
+      <sensor><id>4</id><name>rgbd</name><image_type>depth</image_type></sensor>
+    </plugin>
+  </model>
+</sdf>

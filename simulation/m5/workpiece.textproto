@@ -1,0 +1,5 @@
+metadata {
+  id { package: "io.github.ivanrulik.workcell_lab" name: "m5_workpiece" }
+  vendor { display_name: "Workcell Lab" }
+  display_name: "Centered M5 cuboid"
+}
