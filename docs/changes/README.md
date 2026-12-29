@@ -30,6 +30,7 @@ Keep these records short. They are navigation and evidence, not a copy of the di
 | [0012](0012-m4-palletizing.md) | Fill a simulated tray with unique workpieces | [0008](../decisions/0008-m4-palletizing.md) |
 | [0013](0013-m4-occupancy-verification.md) | Verify occupied-slot wiring and committed poses | [0008](../decisions/0008-m4-palletizing.md) |
 | [0014](0014-m5-native-perception.md) | Stage native RGB-D source selection for M5 | [0009](../decisions/0009-m5-native-perception.md) |
+| [0015](0015-m5-acceptance-review.md) | Bind M5 acceptance to the warmed estimator and calibrated streams | none |
 
 ## Template
 

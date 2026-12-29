@@ -77,7 +77,12 @@ py_binary(
     data = ["workpiece.sdf"],
     deps = [
         "//intrinsic_sdk/intrinsic/solutions:deployments",
+        "@com_github_grpc_grpc//src/python/grpcio/grpc:grpcio",
+        "@intrinsic_apis//intrinsic/perception/proto/v1:capture_result_py_pb2",
+        "@intrinsic_apis//intrinsic/perception/proto/v1:image_buffer_py_pb2",
         "@intrinsic_apis//intrinsic/perception/proto/v1:pose_estimator_id_py_pb2",
+        "@intrinsic_apis//intrinsic/platform/pubsub/kvstore_grpc:kvstore_py_pb2",
+        "@intrinsic_apis//intrinsic/platform/pubsub/kvstore_grpc:kvstore_py_pb2_grpc",
         "@intrinsic_apis//intrinsic/platform/pubsub:storage_location_py_pb2",
     ],
 )

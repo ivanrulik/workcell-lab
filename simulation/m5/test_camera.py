@@ -1,5 +1,6 @@
 """Offline checks for the managed camera package and native sensor mapping."""
 
+import json
 import math
 from pathlib import Path
 import subprocess
@@ -35,6 +36,11 @@ class CameraTests(unittest.TestCase):
             self.assertAlmostEqual(float(lens.findtext(axis)), focal)
         self.assertEqual(float(lens.findtext("cx")), width / 2)
         self.assertEqual(float(lens.findtext("cy")), height / 2)
+        calibration = json.loads((HERE / "acceptance/camera.json").read_text())
+        self.assertEqual(calibration["dimensions"], [width, height])
+        self.assertEqual(calibration["intrinsics"],
+                         [float(lens.findtext(axis)) for axis in ("fx", "fy", "cx", "cy")])
+        self.assertEqual((calibration["rgb_id"], calibration["depth_id"]), (1, 4))
 
     def test_staging_keeps_existing_m1_package_and_refuses_overwrite(self):
         with tempfile.TemporaryDirectory() as temp:

@@ -1,6 +1,6 @@
 # 0014 — Stage native RGB-D source selection for M5
 
-Change unit: Stage native RGB-D source selection for M5
+Change unit: [PR #6](https://github.com/ivanrulik/workcell-lab/pull/6)
 Date: 2026-12-29
 Decisions: [0009](../decisions/0009-m5-native-perception.md)
 

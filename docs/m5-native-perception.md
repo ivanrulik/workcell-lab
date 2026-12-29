@@ -2,11 +2,13 @@
 
 The runner captures paired RGB and depth and passes that capture to the native
 pose estimation skill in the same Intrinsic Executive operation. It verifies the
-capture key, surveyed camera pose, estimate, simulator identity and stationary
-home. The detected part center determines source A1. Gazebo truth can veto
+capture key, surveyed camera pose, sensor IDs, buffer and calibration dimensions,
+and lens intrinsics for both streams. It also validates the estimate, simulator
+identity and stationary home. The detected part center determines source A1. Gazebo truth can veto
 motion. The first ICON start request must be dispatched within 10 seconds of
 starting the Executive operation, including the Gazebo check and action
-registration. The skill's CaptureData result supplies no sensor-level timestamps.
+registration. The runner reads the same capture used by the estimator through Core's gRPC
+KVStore. The motion deadline uses the runner clock.
 
 ## Build and deploy in an isolated simulation guest
 
@@ -97,15 +99,18 @@ checks for the warmup error message.
 
 Start acceptance with a fresh deployment and a warmed estimator service. The checked-in camera
 calibration records the independently surveyed Gazebo mount in world coordinates
-and a unit quaternion in x, y, z, w order.
+and a unit quaternion in x, y, z, w order. Set `EVIDENCE` to a new directory
+path under an existing writable parent for each run. The wrapper creates the
+directory and refuses to reuse an existing one.
 
 ```sh
-mkdir -p "$EVIDENCE"
 "$REPO/simulation/m5/acceptance/run.sh" "$CORE" "$REPO" "$EVIDENCE"
 ```
 
-The wrapper checks local launchers and inputs, estimator pod readiness and
-resident warmup first. IOC Train then registers the staged cuboid using the
+Before registration, the wrapper verifies the isolated K3s simulation using
+the motion runner's kubeconfig. It records the ready estimator pod UID,
+container ID and name alongside the current container's warmup log and
+checks the same identity across registration and all trials. IOC Train then registers the staged cuboid using the
 `orange cuboid` prompt. The wrapper requires explicit save confirmation before
 running the two positives and the offset negative.
 

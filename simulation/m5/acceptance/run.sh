@@ -3,7 +3,7 @@ set -Eeuo pipefail
 
 core=$(realpath "${1:?Usage: run.sh CORE REPO EVIDENCE}")
 repo=$(realpath "${2:?Repository path required}")
-evidence=$(realpath "${3:?Existing evidence directory required}")
+evidence=$(realpath -m "${3:?Fresh evidence directory path required}")
 cd "$core"
 package=bazel-bin/workcell_lab_m5
 launcher="$package/native_pick"
@@ -15,20 +15,50 @@ protoc=bazel-out/linux_x86_64-opt-exec/bin/external/protobuf+/protoc
 for executable in "$launcher" "$register" "$HOME/bin/grpcurl" "$protoc"; do
     [[ -x "$executable" ]] || { echo "Missing executable: $executable" >&2; exit 1; }
 done
-for command in gz kubectl nvidia-smi timeout; do
+for command in gz kubectl nvidia-smi python3 timeout; do
     command -v "$command" >/dev/null || { echo "Missing command: $command" >&2; exit 1; }
 done
 for input in "$calibration" "$stations"; do
     [[ -r "$input" ]] || { echo "Missing readable input: $input" >&2; exit 1; }
 done
-[[ -d "$evidence" && -w "$evidence" ]] || { echo "Evidence directory must be writable" >&2; exit 1; }
 "$launcher" --help >/dev/null
+mkdir -- "$evidence"
 nvidia-smi -L
-pod=rs-nvidia-pose-estimator-service-0
-kubectl -n app-resources wait --for=condition=Ready --timeout=10s "pod/$pod"
-kubectl -n app-resources logs "$pod" > "$evidence/warmup.log"
+
+# Use the runner's pinned kubeconfig and managed-simulation guard before any
+# registration RPC. Read current logs from the same container we later trial.
+m2_python() {
+    PYTHONPATH="$repo/simulation/m2" python3 - "$@"
+}
+
+m2_python "$evidence" <<'PYTHON'
+from pathlib import Path
+import sys
+
+import native_pick as native
+import run as cell
+
+evidence = Path(sys.argv[1])
+cell.require_simulation()
+identity = native.estimator_instance()
+logs = cell.run(*cell.PODS, "logs", native.ESTIMATOR_POD, "--container", identity[2])
+native.require_estimator(identity)
+(evidence / "warmup.log").write_text(logs)
+(evidence / "estimator-instance.txt").write_text(" ".join(identity) + "\n")
+PYTHON
+read -r pod_uid container_id container_name < "$evidence/estimator-instance.txt"
 grep -F 'Staged resident warmup completed' "$evidence/warmup.log"
 ! grep -F 'Service warmup encountered an issue' "$evidence/warmup.log" || exit 1
+
+check_estimator() {
+    m2_python "$pod_uid" "$container_id" "$container_name" <<'PYTHON'
+import sys
+import native_pick as native
+native.require_estimator(sys.argv[1:])
+PYTHON
+}
+
+check_estimator
 
 timeout 180 "$register" --address=localhost:17080 \
     --scene_object_id=io.github.ivanrulik.workcell_lab.m5_workpiece \
@@ -37,14 +67,18 @@ timeout 180 "$register" --address=localhost:17080 \
     --text_prompt="orange cuboid" 2>&1 | tee "$evidence/registration.log"
 # The pinned tool can return zero after an early RPC failure.
 grep -Fx "Complete! Pose estimator $estimator saved." "$evidence/registration.log"
+check_estimator
 
 trial() {
-    name=$1
+    local name=$1
     shift
+    check_estimator
     timeout 150 "$launcher" --core "$core" --camera workcell_rgbd \
         --perception nvidia_pose_estimator_service --estimator "$estimator" \
         --rgb-id 1 --depth-id 4 --camera-calibration "$calibration" \
+        --estimator-instance "$pod_uid" "$container_id" "$container_name" \
         "$@" 2>&1 | tee "$evidence/$name.log"
+    check_estimator
 }
 trial centered --stations "$stations"
 trial alternate --stations "$stations" --fixture-yaw 0.08
